@@ -10,6 +10,9 @@
     if (!v) return fallback;
     return v.startsWith('#') ? v : '#' + v;
   };
+  // MindMeister stores colours as bare RRGGBB, the colour inputs speak #rrggbb
+  const bare = (v) => (v || '').replace('#', '').toUpperCase();
+  const nowIso = () => new Date().toISOString();
 
   function decodeTitle(title) {
     return (title || '').replace(/\r\n?/g, '\n').trim();
@@ -53,8 +56,6 @@
   const sidebar = $('sidebar');
   const sidebarTree = $('mapTree');
   const searchInput = $('searchInput');
-  const openFolderBtn = $('openFolderBtn');
-  const openFolderBtn2 = $('openFolderBtn2');
   const folderApiWarning = $('folderApiWarning');
   const emptyState = $('emptyState');
   const topbar = $('topbar');
@@ -68,38 +69,60 @@
   const dropOverlay = $('dropOverlay');
   const lightbox = $('lightbox');
   const lightboxImg = $('lightboxImg');
+  const saveStatusEl = $('saveStatus');
+  const hintBar = $('hintBar');
+  const inspector = $('inspector');
 
   // ---------------------------------------------------------------------
   // state
   // ---------------------------------------------------------------------
   let fileTree = null;           // {type:'folder'|'file', name, children|handle|file}
+  let rootDirHandle = null;      // the folder the user picked (needed to write files)
   let currentMap = null;         // parsed map.json data of the open map
+  let currentFileNode = null;    // sidebar entry the open map came from
+  let currentZip = null;         // the archive it was read from — keeps images on save
   let currentImages = null;      // id -> object URL
   let currentImageSizes = {};    // id -> {w, h} of the decoded picture
   let collapsed = new Set();     // node ids collapsed by the user
   let layoutById = new Map();    // id -> {cx, cy, w, h, dir} computed by the layout pass
+  let nodeEls = new Map();       // id -> the node element currently on screen
   let mapBounds = null;          // {minX, maxX, minY, maxY} of the laid out map
   let scale = 1, panX = 0, panY = 0;
   let activeFileEl = null;
   let viewToken = 0;             // guards a deferred reset against later view commands
+
+  // editing state
+  let selectedId = null;
+  let editingId = null;
+  let editSnapshot = null;       // map state captured when inline editing started
+  let editingIsNew = false;      // the node was created for this edit and dies if left blank
+  let undoStack = [], redoStack = [];
+  let dirty = false;
+  let saveTimer = null, saving = false, saveQueued = false;
+  const backedUp = new Set();    // files already copied into _backup this session
+  let dragNode = null, dropTargetEl = null;
 
   // layout metrics (in map units — the canvas layer is scaled as a whole)
   const H_GAP = 64;              // horizontal space between a node and its children
   const V_GAP = 14;              // vertical space between sibling subtrees
   const ROOT_GAP = 78;           // horizontal space between the root and its children
   const MIN_SCALE = 0.05, MAX_SCALE = 3;
+  const UNDO_LIMIT = 60;
+  const BACKUP_DIR = '_backup';
 
   // ===========================================================================================
   // Folder scanning
   // ===========================================================================================
-  async function scanDirectoryHandle(dirHandle, name) {
-    const node = { type: 'folder', name, children: [] };
+  async function scanDirectoryHandle(dirHandle, name, path) {
+    const node = { type: 'folder', name, handle: dirHandle, path: path || [], children: [] };
     for await (const [childName, handle] of dirHandle.entries()) {
       if (handle.kind === 'directory') {
-        const sub = await scanDirectoryHandle(handle, childName);
+        // our own backup copies are not part of the user's map library
+        if (childName === BACKUP_DIR) continue;
+        const sub = await scanDirectoryHandle(handle, childName, node.path.concat(childName));
         if (sub.children.length) node.children.push(sub);
       } else if (childName.toLowerCase().endsWith('.mind')) {
-        node.children.push({ type: 'file', name: childName, handle });
+        node.children.push({ type: 'file', name: childName, handle, dirHandle, path: node.path });
       }
     }
     sortTree(node);
@@ -223,9 +246,11 @@
   // Loading a .mind file
   // ===========================================================================================
   async function openFile(fileNode, crumb, el) {
+    if (dirty) await saveNow();
     setActiveFile(el || null);
     try {
       const file = fileNode.handle ? await fileNode.handle.getFile() : fileNode.file;
+      currentFileNode = fileNode;
       await loadMapFromBlob(file, fileNode.name.replace(/\.mind$/i, ''), crumb);
     } catch (err) {
       console.error(err);
@@ -269,9 +294,231 @@
       currentImageSizes[id] = await naturalSize(currentImages[id]);
     }
 
+    currentZip = zip;
     currentMap = data;
     collapsed = new Set();
+    undoStack = []; redoStack = [];
+    selectedId = null; editingId = null;
+    dirty = false;
+    setStatus(currentFileNode && currentFileNode.handle ? 'Все изменения сохранены' : 'Только чтение');
     renderMapUI(title, crumb);
+  }
+
+  // ===========================================================================================
+  // Map model
+  // ===========================================================================================
+  // deep copy without the internal fields the renderer hangs on the tree
+  function cleanClone(v) {
+    if (Array.isArray(v)) return v.map(cleanClone);
+    if (v && typeof v === 'object') {
+      const out = {};
+      Object.keys(v).forEach((k) => { if (k[0] !== '_') out[k] = cleanClone(v[k]); });
+      return out;
+    }
+    return v;
+  }
+
+  function findNode(id, root) {
+    let found = null;
+    (function walk(n) {
+      if (found || !n) return;
+      if (n.id === id) { found = n; return; }
+      (n.children || []).forEach(walk);
+    })(root || (currentMap && currentMap.root));
+    return found;
+  }
+
+  function nextNodeId() {
+    let max = 0;
+    (function walk(n) {
+      const v = Number(n.id);
+      if (Number.isFinite(v)) max = Math.max(max, v);
+      (n.children || []).forEach(walk);
+    })(currentMap.root);
+    return max + 1;
+  }
+
+  function makeNode(title) {
+    const ts = nowIso();
+    return {
+      id: nextNodeId(), title: title || '', rank: null, pos: [null, null], icon: null,
+      style: null, created_at: ts, updated_at: ts, note: null, link: null, links: [],
+      task: { from: null, until: null, resource: null, effort: null, notify: 1 },
+      external_task: null, attachments: [], image: null, children: [],
+      boundary: null, video: null, property: null,
+    };
+  }
+
+  function touch(node) { node.updated_at = nowIso(); }
+
+  // keep the sibling order stored in the file in step with the array order
+  function reindexRanks(parent) {
+    (parent.children || []).forEach((c, i) => { c.rank = i + 1; });
+  }
+
+  function isDescendant(candidate, ancestor) {
+    let n = candidate;
+    while (n) {
+      if (n === ancestor) return true;
+      n = n._parent;
+    }
+    return false;
+  }
+
+  // MindMeister balances new top-level branches between the two sides
+  function sideForNewRootChild() {
+    let left = 0, right = 0;
+    (currentMap.root.children || []).forEach((c) => (sideOf(c) < 0 ? left++ : right++));
+    return left < right ? -1 : 1;
+  }
+
+  // ===========================================================================================
+  // Undo / redo
+  // ===========================================================================================
+  function snapshot() {
+    return JSON.stringify(cleanClone(currentMap));
+  }
+
+  function pushUndo(snap) {
+    undoStack.push(snap != null ? snap : snapshot());
+    if (undoStack.length > UNDO_LIMIT) undoStack.shift();
+    redoStack = [];
+    updateHistoryButtons();
+  }
+
+  function restore(snap) {
+    currentMap = JSON.parse(snap);
+    if (selectedId != null && !findNode(selectedId)) selectedId = null;
+    collapsed = new Set(Array.from(collapsed).filter((id) => findNode(id)));
+    drawAll();
+    markDirty();
+  }
+
+  function undo() {
+    if (!undoStack.length) return;
+    cancelEditing();
+    redoStack.push(snapshot());
+    restore(undoStack.pop());
+    updateHistoryButtons();
+  }
+
+  function redo() {
+    if (!redoStack.length) return;
+    cancelEditing();
+    undoStack.push(snapshot());
+    restore(redoStack.pop());
+    updateHistoryButtons();
+  }
+
+  function updateHistoryButtons() {
+    $('undoBtn').disabled = !undoStack.length;
+    $('redoBtn').disabled = !redoStack.length;
+  }
+
+  // ===========================================================================================
+  // Mutations
+  // ===========================================================================================
+  function addChild(parent, opts) {
+    pushUndo();
+    const node = makeNode('');
+    node._parent = parent;
+    if (!parent.children) parent.children = [];
+    if (parent === currentMap.root) {
+      const dir = sideForNewRootChild();
+      node.pos = [dir * 260, 0];
+    }
+    parent.children.push(node);
+    reindexRanks(parent);
+    touch(parent);
+    collapsed.delete(parent.id);
+    drawAll();
+    setSelected(node.id);
+    if (!opts || opts.edit !== false) startEditing(node.id, null, true);
+    markDirty();
+    return node;
+  }
+
+  function addSibling(node, opts) {
+    const parent = node._parent;
+    if (!parent) return addChild(node, opts);   // the root has no siblings
+    pushUndo();
+    const fresh = makeNode('');
+    fresh._parent = parent;
+    fresh.pos = parent === currentMap.root ? [sideOf(node) * 260, 0] : [null, null];
+    const at = parent.children.indexOf(node);
+    parent.children.splice(at + 1, 0, fresh);
+    reindexRanks(parent);
+    touch(parent);
+    drawAll();
+    setSelected(fresh.id);
+    if (!opts || opts.edit !== false) startEditing(fresh.id, null, true);
+    markDirty();
+    return fresh;
+  }
+
+  function deleteNode(node) {
+    const parent = node._parent;
+    if (!parent) { alert('Корневой узел удалить нельзя'); return; }
+    pushUndo();
+    const at = parent.children.indexOf(node);
+    parent.children.splice(at, 1);
+    reindexRanks(parent);
+    touch(parent);
+    const nextSel = parent.children[at] || parent.children[at - 1] || parent;
+    drawAll();
+    setSelected(nextSel.id);
+    markDirty();
+  }
+
+  function moveNode(node, newParent) {
+    if (!node._parent || node === newParent) return;
+    if (isDescendant(newParent, node)) return;   // cannot become a child of itself
+    pushUndo();
+    const old = node._parent;
+    old.children.splice(old.children.indexOf(node), 1);
+    reindexRanks(old);
+    if (!newParent.children) newParent.children = [];
+    newParent.children.push(node);
+    node.pos = newParent === currentMap.root ? [sideForNewRootChild() * 260, 0] : [null, null];
+    reindexRanks(newParent);
+    touch(node); touch(old); touch(newParent);
+    collapsed.delete(newParent.id);
+    drawAll();
+    setSelected(node.id);
+    markDirty();
+  }
+
+  function reorderNode(node, delta) {
+    const parent = node._parent;
+    if (!parent) return;
+    const at = parent.children.indexOf(node);
+    const to = at + delta;
+    if (to < 0 || to >= parent.children.length) return;
+    pushUndo();
+    parent.children.splice(at, 1);
+    parent.children.splice(to, 0, node);
+    reindexRanks(parent);
+    drawAll();
+    setSelected(node.id);
+    markDirty();
+  }
+
+  function setNodeStyle(node, patch) {
+    pushUndo();
+    node.style = Object.assign({}, node.style || {}, patch);
+    // an empty style object reads better as "inherit from the theme"
+    if (Object.keys(node.style).every((k) => node.style[k] == null)) node.style = null;
+    touch(node);
+    drawAll();
+    markDirty();
+  }
+
+  function resetNodeStyle(node) {
+    pushUndo();
+    node.style = null;
+    touch(node);
+    drawAll();
+    markDirty();
   }
 
   // ===========================================================================================
@@ -280,8 +527,11 @@
   function renderMapUI(title, crumb) {
     emptyState.style.display = 'none';
     topbar.hidden = false;
+    hintBar.hidden = false;
     mapTitleEl.textContent = title;
     folderCrumbEl.textContent = crumb || 'Мои карты';
+    renderStylePalette();          // the swatches come from the open map's theme
+    updateHistoryButtons();
     drawAll();
     resetView();
   }
@@ -299,9 +549,13 @@
     const themeStyle = isRoot ? theme.root_style : theme.nodes_style;
     const themeTextColor = (themeStyle && themeStyle.color) || '3D474D';
     const lineColor = hex(st.line_color, hex(theme.line && theme.line.color, '334155'));
-    const bg = hex(st.backgroundColor, null);
+    const bg = hex(st.backgroundColor, isRoot ? hex(themeStyle && themeStyle.backgroundColor, null) : null);
+    let color = hex(st.color, hex(themeTextColor, '3D474D'));
+    // themes give the root white text for its coloured pill; on a bare white
+    // node that would be invisible
+    if (!bg && color.toLowerCase() === '#ffffff') color = '#3d474d';
     return {
-      color: hex(st.color, hex(themeTextColor, '3D474D')),
+      color,
       background: bg || '#ffffff',
       // a filled node gets no competing border
       borderColor: hex(st.borderColor, bg || '#dfe3ea'),
@@ -357,6 +611,7 @@
     const st = styleForNode(node, isRoot);
     const el = document.createElement('div');
     el.className = 'node' + (isRoot ? ' root-node' : '');
+    el.dataset.id = String(node.id);
     el.style.color = st.color;
     el.style.background = st.background;
     el.style.borderColor = st.borderColor;
@@ -392,15 +647,11 @@
       body.appendChild(icon);
     }
 
-    const title = decodeTitle(node.title);
-    if (title) {
-      const txt = document.createElement('span');
-      txt.className = 'node-text';
-      txt.textContent = title;
-      body.appendChild(txt);
-    } else if (!localSrc && !iconSrc) {
-      body.appendChild(document.createTextNode('—'));
-    }
+    // the text span always exists so inline editing has somewhere to live
+    const txt = document.createElement('span');
+    txt.className = 'node-text' + (!localSrc && !iconSrc ? ' placeholder' : '');
+    txt.textContent = decodeTitle(node.title);
+    body.appendChild(txt);
 
     if (node.link && node.link.url) {
       const a = document.createElement('a');
@@ -413,14 +664,20 @@
       a.addEventListener('click', (e) => e.stopPropagation());
       body.appendChild(a);
     }
-    if (node.note) {
-      el.title = typeof node.note === 'string' ? node.note : (node.note.text || '');
+    const noteText = node.note ? (typeof node.note === 'string' ? node.note : node.note.text || '') : '';
+    if (noteText) {
+      const mark = document.createElement('span');
+      mark.className = 'node-note';
+      mark.textContent = '✎';
+      body.appendChild(mark);
+      el.title = noteText;
     }
 
     el.appendChild(body);
 
     const kidCount = (node.children || []).length;
     if (kidCount) {
+      el.classList.add('has-toggle');
       const isClosed = collapsed.has(node.id);
       if (isClosed) el.classList.add('collapsed-parent');
       const toggle = document.createElement('button');
@@ -436,6 +693,24 @@
       });
       el.appendChild(toggle);
     }
+
+    const plus = document.createElement('button');
+    plus.type = 'button';
+    plus.className = 'add-child';
+    plus.textContent = '+';
+    plus.title = 'Добавить подтему (Tab)';
+    plus.addEventListener('click', (e) => { e.stopPropagation(); addChild(node); });
+    el.appendChild(plus);
+
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (editingId !== node.id) setSelected(node.id);
+    });
+    el.addEventListener('dblclick', (e) => {
+      e.stopPropagation();
+      startEditing(node.id);
+    });
+    attachNodeDrag(el, node);
     return el;
   }
 
@@ -454,22 +729,55 @@
 
     svg.innerHTML = '';
     nodesLayer.innerHTML = '';
-    layoutById = new Map();
+    nodeEls = new Map();
 
-    // 1. build every node and measure it in one layout pass
-    const boxes = new Map();
     visible.forEach((node) => {
       const el = buildNodeEl(node, !node._parent);
       el.style.visibility = 'hidden';
       nodesLayer.appendChild(el);
-      boxes.set(node.id, { node, el, w: 0, h: 0 });
+      nodeEls.set(node.id, el);
     });
-    boxes.forEach((b) => { b.w = b.el.offsetWidth; b.h = b.el.offsetHeight; });
 
-    // 2. height of each subtree band
+    relayout();
+
+    if (selectedId != null) {
+      const el = nodeEls.get(selectedId);
+      if (el) el.classList.add('selected');
+      else selectedId = null;
+    }
+    updateInspector();
+
+    // keep the toggled node under the cursor instead of jumping the whole map
+    if (anchorScreen) {
+      const after = layoutById.get(anchorId);
+      if (after) {
+        panX = anchorScreen.x - after.cx * scale;
+        panY = anchorScreen.y - after.cy * scale;
+        applyTransform();
+      }
+    }
+  }
+
+  // Measures whatever is on screen and places it. Split out of drawAll so that
+  // inline editing can reflow the map on every keystroke without throwing away
+  // the element that currently holds the caret.
+  function relayout() {
+    if (!currentMap || !nodeEls.size) return;
+    const visible = collectVisible(currentMap.root);
+
+    const boxes = new Map();
+    visible.forEach((node) => {
+      const el = nodeEls.get(node.id);
+      if (el) boxes.set(node.id, { node, el, w: el.offsetWidth, h: el.offsetHeight });
+    });
+    if (!boxes.size) return;
+    layoutById = new Map();
+
+    // 1. height of each subtree band
     const bandH = new Map();
     (function measure(node) {
       const b = boxes.get(node.id);
+      if (!b) return 0;
       let h = b.h;
       const kids = childrenOf(node);
       if (kids.length) {
@@ -481,9 +789,10 @@
       return h;
     })(currentMap.root);
 
-    // 3. assign positions inside those bands
+    // 2. assign positions inside those bands
     function place(node, dir, edgeX, bandTop) {
       const b = boxes.get(node.id);
+      if (!b) return;
       const cy = bandTop + bandH.get(node.id) / 2;
       const cx = edgeX + dir * (b.w / 2);
       layoutById.set(node.id, { cx, cy, w: b.w, h: b.h, dir });
@@ -517,15 +826,16 @@
       });
     });
 
-    // 4. paint
+    // 3. paint
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     boxes.forEach((b) => {
       const L = layoutById.get(b.node.id);
+      if (!L) return;
       b.el.style.left = L.cx + 'px';
       b.el.style.top = L.cy + 'px';
-      if (L.dir < 0) b.el.classList.add('to-left');
+      b.el.classList.toggle('to-left', L.dir < 0);
       // a pill only reads well while the label stays on one line
-      if (b.el._pill && b.h <= b.el._fontSize * 1.5 + 20) b.el.classList.add('pill');
+      b.el.classList.toggle('pill', !!b.el._pill && b.h <= b.el._fontSize * 1.5 + 20);
       b.el.style.visibility = '';
       minX = Math.min(minX, L.cx - L.w / 2); maxX = Math.max(maxX, L.cx + L.w / 2);
       minY = Math.min(minY, L.cy - L.h / 2); maxY = Math.max(maxY, L.cy + L.h / 2);
@@ -552,17 +862,8 @@
       path.setAttribute('stroke-linecap', 'round');
       frag.appendChild(path);
     });
+    svg.innerHTML = '';
     svg.appendChild(frag);
-
-    // keep the toggled node under the cursor instead of jumping the whole map
-    if (anchorScreen) {
-      const after = layoutById.get(anchorId);
-      if (after) {
-        panX = anchorScreen.x - after.cx * scale;
-        panY = anchorScreen.y - after.cy * scale;
-        applyTransform();
-      }
-    }
   }
 
   function openLightbox(src) {
@@ -571,6 +872,581 @@
   }
   $('lightboxClose').addEventListener('click', () => (lightbox.hidden = true));
   lightbox.addEventListener('click', (e) => { if (e.target === lightbox) lightbox.hidden = true; });
+
+  // ===========================================================================================
+  // Selection
+  // ===========================================================================================
+  function setSelected(id) {
+    if (editingId != null && editingId !== id) commitEditing();
+    if (selectedId != null) {
+      const prev = nodeEls.get(selectedId);
+      if (prev) prev.classList.remove('selected');
+    }
+    selectedId = id;
+    if (id != null) {
+      const el = nodeEls.get(id);
+      if (el) el.classList.add('selected');
+    }
+    updateInspector();
+  }
+
+  function selectedNode() {
+    return selectedId != null ? findNode(selectedId) : null;
+  }
+
+  // scrolls the map so a node sits inside the viewport
+  function revealNode(id) {
+    const L = layoutById.get(id);
+    if (!L) return;
+    const vp = viewportSize();
+    const sx = L.cx * scale + panX, sy = L.cy * scale + panY;
+    const m = 80;
+    let dx = 0, dy = 0;
+    if (sx < m) dx = m - sx; else if (sx > vp.width - m) dx = vp.width - m - sx;
+    if (sy < m) dy = m - sy; else if (sy > vp.height - m) dy = vp.height - m - sy;
+    if (dx || dy) { viewToken++; panX += dx; panY += dy; applyTransform(); }
+  }
+
+  // ===========================================================================================
+  // Inline editing
+  // ===========================================================================================
+  function startEditing(id, initialText, isNew) {
+    const node = findNode(id);
+    const el = nodeEls.get(id);
+    if (!node || !el) return;
+    if (editingId != null && editingId !== id) commitEditing();
+
+    setSelected(id);
+    editingId = id;
+    editingIsNew = !!isNew;
+    editSnapshot = snapshot();
+
+    const txt = el.querySelector('.node-text');
+    el.classList.add('editing');
+    txt.classList.add('editing');
+    try { txt.contentEditable = 'plaintext-only'; } catch (e) { txt.contentEditable = 'true'; }
+    if (!txt.isContentEditable) txt.contentEditable = 'true';
+    if (initialText != null) txt.textContent = initialText;
+
+    txt.focus();
+    const range = document.createRange();
+    range.selectNodeContents(txt);
+    if (initialText != null) range.collapse(false);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    txt.addEventListener('input', onEditInput);
+    txt.addEventListener('blur', onEditBlur);
+    relayout();
+    revealNode(id);
+  }
+
+  function onEditInput() { relayout(); }
+
+  // Handled on window rather than on the editable span: the key event has to be
+  // caught whether it is delivered to the caret or bubbles up from the document.
+  function handleEditKey(e) {
+    if (e.key === 'Escape') { e.preventDefault(); cancelEditing(); return true; }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      const node = findNode(editingId);
+      commitEditing(true);
+      if (node) addSibling(node);
+      return true;
+    }
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const node = findNode(editingId);
+      commitEditing(true);
+      if (node) addChild(node);
+      return true;
+    }
+    return false;
+  }
+
+  function onEditBlur() { commitEditing(); }
+
+  // Blur alone is not enough: a click on the sidebar or the inspector has to
+  // commit the edit too, and the browser skips blur while the page is not focused.
+  document.addEventListener('pointerdown', (e) => {
+    if (editingId == null) return;
+    const editingEl = nodeEls.get(editingId);
+    const t = e.target;
+    if (editingEl && t instanceof Element && t.closest('.node') === editingEl) return;
+    commitEditing();
+  }, true);
+
+  function detachEditor(el) {
+    const txt = el && el.querySelector('.node-text');
+    if (!txt) return null;
+    txt.removeEventListener('input', onEditInput);
+    txt.removeEventListener('blur', onEditBlur);
+    txt.contentEditable = 'false';
+    txt.classList.remove('editing');
+    el.classList.remove('editing');
+    return txt;
+  }
+
+  // A node created for an edit that was left blank is thrown away again, the way
+  // MindMeister does — except in the Tab/Enter chain, which keeps typing going.
+  function dropIfBlank(id) {
+    const node = findNode(id);
+    if (!node || !node._parent) return false;
+    if (decodeTitle(node.title) || (node.children || []).length || node.image) return false;
+    const parent = node._parent;
+    parent.children.splice(parent.children.indexOf(node), 1);
+    reindexRanks(parent);
+    if (undoStack.length) undoStack.pop();     // drop the entry that created it
+    updateHistoryButtons();
+    drawAll();
+    setSelected(parent.id);
+    return true;
+  }
+
+  function commitEditing(keepBlank) {
+    if (editingId == null) return;
+    const id = editingId;
+    const wasNew = editingIsNew;
+    editingId = null;
+    editingIsNew = false;
+    const el = nodeEls.get(id);
+    const txt = detachEditor(el);
+    const node = findNode(id);
+    if (!node || !txt) { editSnapshot = null; return; }
+    const value = txt.innerText.replace(/ /g, ' ').replace(/\n+$/, '');
+    if (decodeTitle(value) !== decodeTitle(node.title)) {
+      if (editSnapshot) pushUndo(editSnapshot);
+      node.title = value;
+      touch(node);
+      markDirty();
+      drawAll();
+      setSelected(id);
+    }
+    editSnapshot = null;
+    if (wasNew && !keepBlank) dropIfBlank(id);
+  }
+
+  function cancelEditing() {
+    if (editingId == null) return;
+    const id = editingId;
+    const wasNew = editingIsNew;
+    editingId = null;
+    editingIsNew = false;
+    const el = nodeEls.get(id);
+    detachEditor(el);
+    editSnapshot = null;
+    drawAll();
+    setSelected(id);
+    if (wasNew) dropIfBlank(id);
+  }
+
+  // ===========================================================================================
+  // Drag a node onto another one to re-parent it
+  // ===========================================================================================
+  function attachNodeDrag(el, node) {
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      if (editingId === node.id) return;                       // let the caret work
+      if (e.target.closest('.toggle, .add-child, .node-link, .node-thumb')) return;
+      if (!node._parent) return;                               // the root stays put
+      const start = { x: e.clientX, y: e.clientY };
+      let active = false;
+
+      const move = (ev) => {
+        if (!active) {
+          if (Math.abs(ev.clientX - start.x) + Math.abs(ev.clientY - start.y) < 5) return;
+          active = true;
+          dragNode = node;
+          el.classList.add('drag-source');
+        }
+        markDropTarget(ev.clientX, ev.clientY, node);
+      };
+      const up = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        if (!active) return;
+        el.classList.remove('drag-source');
+        const target = dropTargetEl;
+        clearDropTarget();
+        dragNode = null;
+        if (target) {
+          const targetNode = findNode(idFromEl(target));
+          if (targetNode) moveNode(node, targetNode);
+        }
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+    });
+  }
+
+  function idFromEl(el) {
+    const raw = el.dataset.id;
+    for (const id of nodeEls.keys()) if (String(id) === raw) return id;
+    return null;
+  }
+
+  function markDropTarget(clientX, clientY, dragged) {
+    const hit = document.elementFromPoint(clientX, clientY);
+    const nodeEl = hit && hit.closest ? hit.closest('.node') : null;
+    let ok = null;
+    if (nodeEl) {
+      const target = findNode(idFromEl(nodeEl));
+      if (target && target !== dragged && target !== dragged._parent && !isDescendant(target, dragged)) {
+        ok = nodeEl;
+      }
+    }
+    if (ok !== dropTargetEl) {
+      clearDropTarget();
+      dropTargetEl = ok;
+      if (dropTargetEl) dropTargetEl.classList.add('drop-target');
+    }
+  }
+
+  function clearDropTarget() {
+    if (dropTargetEl) dropTargetEl.classList.remove('drop-target');
+    dropTargetEl = null;
+  }
+
+  // ===========================================================================================
+  // Inspector
+  // ===========================================================================================
+  function renderStylePalette() {
+    const box = $('stylePalette');
+    box.innerHTML = '';
+    const reset = document.createElement('button');
+    reset.className = 'style-swatch reset';
+    reset.textContent = '✕';
+    reset.title = 'Сбросить оформление';
+    reset.addEventListener('click', () => {
+      const n = selectedNode();
+      if (n) resetNodeStyle(n);
+    });
+    box.appendChild(reset);
+
+    // most exported maps carry no palette of their own — offer the stock one
+    const themeStyles = (currentMap && currentMap.theme && currentMap.theme.styles) || [];
+    const styles = themeStyles.length ? themeStyles : DEFAULT_THEME.styles;
+    styles.forEach((s) => {
+      const sw = document.createElement('button');
+      sw.className = 'style-swatch';
+      sw.style.background = hex(s.backgroundColor, '#ffffff');
+      sw.style.color = hex(s.color, '#3d474d');
+      sw.textContent = 'A';
+      sw.title = 'Применить стиль темы';
+      sw.addEventListener('click', () => {
+        const n = selectedNode();
+        if (!n) return;
+        setNodeStyle(n, {
+          color: bare(hex(s.color, '3D474D')),
+          backgroundColor: s.backgroundColor ? bare(s.backgroundColor) : null,
+          borderColor: s.borderColor ? bare(s.borderColor) : null,
+        });
+      });
+      box.appendChild(sw);
+    });
+  }
+
+  function updateInspector() {
+    const node = selectedNode();
+    if (!node || !currentMap) {
+      inspector.hidden = true;
+      return;
+    }
+    inspector.hidden = false;
+    const isRoot = !node._parent;
+    const eff = styleForNode(node, isRoot);
+    const st = node.style || {};
+
+    $('boldBtn').classList.toggle('on', !!eff.bold);
+    $('italicBtn').classList.toggle('on', !!eff.italic);
+    $('fontSizeSel').value = String(st.fontSize || (isRoot ? 150 : 100));
+    $('shapeSel').value = eff.pill ? 'pill' : 'box';
+    $('textColor').value = eff.color.length === 7 ? eff.color : '#3d474d';
+    $('bgColor').value = eff.background.length === 7 ? eff.background : '#ffffff';
+    $('linkInput').value = (node.link && node.link.url) || '';
+    $('noteInput').value = node.note ? (typeof node.note === 'string' ? node.note : node.note.text || '') : '';
+    $('deleteNodeBtn').disabled = isRoot;
+  }
+
+  function withSelected(fn) {
+    const n = selectedNode();
+    if (n) fn(n);
+  }
+
+  $('inspClose').addEventListener('click', () => setSelected(null));
+  $('boldBtn').addEventListener('click', () => withSelected((n) => {
+    setNodeStyle(n, { bold: !styleForNode(n, !n._parent).bold });
+  }));
+  $('italicBtn').addEventListener('click', () => withSelected((n) => {
+    setNodeStyle(n, { italic: !styleForNode(n, !n._parent).italic });
+  }));
+  $('fontSizeSel').addEventListener('change', (e) => withSelected((n) => {
+    setNodeStyle(n, { fontSize: Number(e.target.value) });
+  }));
+  $('shapeSel').addEventListener('change', (e) => withSelected((n) => {
+    setNodeStyle(n, { boxStyle: e.target.value === 'pill' ? 'pill' : null });
+  }));
+  $('textColor').addEventListener('change', (e) => withSelected((n) => {
+    setNodeStyle(n, { color: bare(e.target.value) });
+  }));
+  $('bgColor').addEventListener('change', (e) => withSelected((n) => {
+    const v = bare(e.target.value);
+    setNodeStyle(n, { backgroundColor: v, borderColor: v });
+  }));
+  $('linkInput').addEventListener('change', (e) => withSelected((n) => {
+    const url = e.target.value.trim();
+    pushUndo();
+    n.link = url ? Object.assign({}, n.link || {}, { url }) : null;
+    touch(n);
+    drawAll();
+    markDirty();
+  }));
+  $('noteInput').addEventListener('change', (e) => withSelected((n) => {
+    const text = e.target.value;
+    pushUndo();
+    if (!text.trim()) n.note = null;
+    else if (n.note && typeof n.note === 'object') n.note = Object.assign({}, n.note, { text });
+    else n.note = text;
+    touch(n);
+    drawAll();
+    markDirty();
+  }));
+  $('deleteNodeBtn').addEventListener('click', () => withSelected(deleteNode));
+
+  // ===========================================================================================
+  // Saving
+  // ===========================================================================================
+  function setStatus(text, kind) {
+    saveStatusEl.textContent = text || '';
+    saveStatusEl.className = 'save-status' + (kind ? ' ' + kind : '');
+    saveStatusEl.style.cursor = kind === 'error' ? 'pointer' : '';
+  }
+
+  function markDirty() {
+    dirty = true;
+    setStatus('Есть несохранённые изменения', 'dirty');
+    scheduleSave();
+  }
+
+  function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { saveNow(); }, 1200);
+  }
+
+  function serializeMap() {
+    const out = cleanClone(currentMap);
+    return JSON.stringify(out);
+  }
+
+  async function buildMindBlob() {
+    const zip = currentZip || new JSZip();
+    zip.file('map.json', serializeMap());
+    return zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+  }
+
+  async function ensureWritePermission(handle) {
+    if (!handle || !handle.queryPermission) return true;
+    if ((await handle.queryPermission({ mode: 'readwrite' })) === 'granted') return true;
+    try {
+      return (await handle.requestPermission({ mode: 'readwrite' })) === 'granted';
+    } catch (err) {
+      return false;   // requestPermission needs a user gesture; the status bar offers a retry
+    }
+  }
+
+  // Keep the untouched MindMeister export around before writing over it.
+  async function backupOriginal() {
+    const f = currentFileNode;
+    if (!f || !f.handle || !rootDirHandle) return;
+    const key = (f.path || []).concat(f.name).join('/');
+    if (backedUp.has(key)) return;
+    try {
+      let dir = await rootDirHandle.getDirectoryHandle(BACKUP_DIR, { create: true });
+      for (const seg of f.path || []) dir = await dir.getDirectoryHandle(seg, { create: true });
+      try {
+        await dir.getFileHandle(f.name);
+        backedUp.add(key);
+        return;                                  // an earlier session already saved a copy
+      } catch (err) { /* no backup yet — make one */ }
+      const original = await f.handle.getFile();
+      const fh = await dir.getFileHandle(f.name, { create: true });
+      const w = await fh.createWritable();
+      await w.write(await original.arrayBuffer());
+      await w.close();
+      backedUp.add(key);
+    } catch (err) {
+      console.warn('Не удалось сделать резервную копию', err);
+    }
+  }
+
+  async function saveNow() {
+    if (!currentMap || !dirty) return;
+    const handle = currentFileNode && currentFileNode.handle;
+    if (!handle) {
+      setStatus('Нет доступа к файлу — нажмите, чтобы скачать .mind', 'error');
+      return;
+    }
+    if (saving) { saveQueued = true; return; }
+    saving = true;
+    setStatus('Сохранение…');
+    try {
+      if (!(await ensureWritePermission(handle))) {
+        setStatus('Нужно разрешение на запись — нажмите здесь', 'error');
+        return;
+      }
+      await backupOriginal();
+      const blob = await buildMindBlob();
+      const w = await handle.createWritable();
+      await w.write(blob);
+      await w.close();
+      dirty = false;
+      const t = new Date();
+      setStatus('Сохранено в ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0'));
+    } catch (err) {
+      console.error(err);
+      setStatus('Ошибка сохранения: ' + err.message, 'error');
+    } finally {
+      saving = false;
+      if (saveQueued) { saveQueued = false; scheduleSave(); }
+    }
+  }
+
+  async function downloadCurrentMap() {
+    if (!currentMap) return;
+    const blob = await buildMindBlob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (mapTitleEl.textContent || 'map') + '.mind';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  // the status line doubles as the retry button when a save could not go through
+  saveStatusEl.addEventListener('click', () => {
+    if (!saveStatusEl.classList.contains('error')) return;
+    if (currentFileNode && currentFileNode.handle) saveNow();
+    else downloadCurrentMap();
+  });
+
+  window.addEventListener('beforeunload', (e) => {
+    if (!dirty) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
+
+  // ===========================================================================================
+  // Creating a map
+  // ===========================================================================================
+  const DEFAULT_THEME = {
+    name: 'default',
+    root_style: { fontSize: 150, boxStyle: 2, color: 'FFFFFF', backgroundColor: '4DC4FF', borderColor: '4DC4FF', bold: false, italic: false, borderWidth: 2 },
+    root_children_style: { fontSize: 120, boxStyle: 2, color: '3D474D', backgroundColor: 'FFFFFF', borderColor: 'FFFFFF', bold: true, italic: false, borderWidth: 2 },
+    nodes_style: { fontSize: 100, boxStyle: 2, color: '444E53', backgroundColor: null, borderColor: null, bold: false, italic: false, borderWidth: 2 },
+    background: { image: null, color: 'F0F5F8', repeat: true },
+    line: { color: 'CED5D9', style: 2 },
+    styles: [
+      { fontSize: 150, boxStyle: 2, color: 'FFFFFF', backgroundColor: '4DC4FF', borderColor: '4DC4FF', bold: false, italic: false, borderWidth: 2 },
+      { fontSize: 120, boxStyle: 2, color: '3D474D', backgroundColor: 'FFFFFF', borderColor: 'FFFFFF', bold: true, italic: false, borderWidth: 2 },
+      { fontSize: 100, boxStyle: 2, color: '444E53', backgroundColor: null, borderColor: null, bold: false, italic: false, borderWidth: 2 },
+      { fontSize: 100, boxStyle: 2, color: '3D474D', backgroundColor: 'FFE9A6', borderColor: 'FFE9A6', bold: false, italic: false, borderWidth: 2 },
+      { fontSize: 100, boxStyle: 2, color: 'FCF5DE', backgroundColor: 'EB5F52', borderColor: 'EB5F52', bold: false, italic: false, borderWidth: 2 },
+      { fontSize: 100, boxStyle: 2, color: 'FFFFFF', backgroundColor: 'CED5D9', borderColor: 'CED5D9', bold: false, italic: false, borderWidth: 2 },
+    ],
+    colors: ['F0F5F8', 'CED5D9', '4DC4FF', 'FFFFFF', '3D474D', '444E53', 'FFE9A6', 'EB5F52', 'FCF5DE'],
+  };
+
+  function blankMap(title) {
+    const ts = nowIso();
+    const root = {
+      id: 1, title, rank: null, pos: [null, null], icon: null, style: null,
+      created_at: ts, updated_at: ts, note: null, link: null, links: [],
+      task: { from: null, until: null, resource: null, effort: null, notify: 1 },
+      external_task: null, attachments: [], image: null, children: [],
+      boundary: null, video: null, property: null,
+    };
+    return {
+      map_version: '3.0', links_exported: true, ranks_exported: false, root,
+      attachments: [], connections: [], images: [],
+      theme: JSON.parse(JSON.stringify(DEFAULT_THEME)),
+      slides: [], layout: 4, custom_colors: [],
+    };
+  }
+
+  const INVALID_FS_CHARS = /[\\/:*?"<>|]/g;
+
+  async function createNewMap() {
+    const title = (prompt('Название новой карты', 'Новая карта') || '').trim();
+    if (!title) return;
+    const fileName = title.replace(INVALID_FS_CHARS, '_').slice(0, 120) + '.mind';
+
+    // a new map goes next to the map you are looking at, otherwise into the root
+    const dirHandle = (currentFileNode && currentFileNode.dirHandle) || rootDirHandle;
+    const dirPath = (currentFileNode && currentFileNode.path) || [];
+
+    if (dirty) await saveNow();
+
+    if (currentImages) Object.values(currentImages).forEach((u) => URL.revokeObjectURL(u));
+    currentImages = {};
+    currentImageSizes = {};
+    currentZip = null;
+    currentMap = blankMap(title);
+    collapsed = new Set();
+    undoStack = []; redoStack = [];
+    selectedId = null; editingId = null;
+
+    if (!dirHandle) {
+      // no folder access (drag & drop session) — the map lives in memory only
+      currentFileNode = { type: 'file', name: fileName, path: [] };
+      setActiveFile(null);
+      dirty = true;
+      setStatus('Нет доступа к папке — нажмите, чтобы скачать .mind', 'error');
+      renderMapUI(title, 'Без папки');
+      setSelected(currentMap.root.id);
+      return;
+    }
+
+    if (!(await ensureWritePermission(rootDirHandle))) {
+      alert('Нужно разрешение на запись в папку, чтобы создавать карты.');
+      return;
+    }
+    try {
+      const handle = await dirHandle.getFileHandle(fileName, { create: true });
+      currentFileNode = { type: 'file', name: fileName, handle, dirHandle, path: dirPath };
+      backedUp.add(dirPath.concat(fileName).join('/'));   // a brand new file has no original
+      const blob = await buildMindBlob();
+      const w = await handle.createWritable();
+      await w.write(blob);
+      await w.close();
+      dirty = false;
+      setStatus('Сохранено');
+    } catch (err) {
+      console.error(err);
+      alert('Не удалось создать файл: ' + err.message);
+      return;
+    }
+
+    renderMapUI(title, dirPath.join(' / ') || 'Мои карты');
+    setSelected(currentMap.root.id);
+    if (rootDirHandle) {
+      await loadDirectory(rootDirHandle);          // show the new file in the sidebar
+      highlightOpenFile();
+    }
+  }
+
+  function highlightOpenFile() {
+    if (!currentFileNode) return;
+    const list = flattenMindFiles(fileTree, []);
+    const match = list.find((f) => f.name === currentFileNode.name);
+    if (match && match._el) {
+      // keep editing through the handle from the fresh scan
+      currentFileNode = match;
+      setActiveFile(match._el);
+    }
+  }
 
   // ===========================================================================================
   // Pan & zoom
@@ -594,8 +1470,9 @@
   // the rect can still be empty before the first paint — fall back to the window
   function viewportSize() {
     const r = viewport.getBoundingClientRect();
+    const inspW = inspector.hidden ? 0 : inspector.offsetWidth;
     return {
-      width: Math.max(320, r.width || window.innerWidth - sidebar.offsetWidth),
+      width: Math.max(320, r.width || window.innerWidth - sidebar.offsetWidth - inspW),
       height: Math.max(240, r.height || window.innerHeight - topbar.offsetHeight),
     };
   }
@@ -668,11 +1545,15 @@
   let dragging = false, dragStart = null;
   viewport.addEventListener('pointerdown', (e) => {
     if (e.target.closest('.node')) return;
+    if (editingId != null) commitEditing();
+    setSelected(null);
     viewToken++;
     dragging = true;
     dragStart = { x: e.clientX, y: e.clientY, panX, panY };
     viewport.classList.add('grabbing');
-    viewport.setPointerCapture(e.pointerId);
+    // capture is a nicety; a pointer id the browser does not know must not
+    // take the whole handler down with it
+    try { viewport.setPointerCapture(e.pointerId); } catch (err) { /* keep panning */ }
   });
   viewport.addEventListener('pointermove', (e) => {
     if (!dragging) return;
@@ -693,6 +1574,8 @@
     zoomAt(vp.width / 2, vp.height / 2, 1 / 1.2);
   });
   $('fitBtn').addEventListener('click', fitToScreen);
+  $('undoBtn').addEventListener('click', undo);
+  $('redoBtn').addEventListener('click', redo);
 
   $('expandAllBtn').addEventListener('click', () => {
     if (!currentMap) return;
@@ -711,10 +1594,89 @@
     fitToScreen();
   });
 
+  // ===========================================================================================
+  // Keyboard
+  // ===========================================================================================
+  function siblingStep(node, delta) {
+    const parent = node._parent;
+    if (!parent) return null;
+    const list = parent.children || [];
+    return list[list.indexOf(node) + delta] || null;
+  }
+
+  function navigate(key) {
+    const node = selectedNode();
+    if (!node) return;
+    let target = null;
+    if (key === 'ArrowUp') target = siblingStep(node, -1);
+    else if (key === 'ArrowDown') target = siblingStep(node, 1);
+    else if (!node._parent) {
+      // the root fans out both ways, so each arrow picks its own side
+      const want = key === 'ArrowLeft' ? -1 : 1;
+      target = childrenOf(node).find((c) => sideOf(c) === want) || null;
+    } else {
+      const dir = (layoutById.get(node.id) || { dir: 1 }).dir;
+      const towardsChildren = (key === 'ArrowRight' && dir > 0) || (key === 'ArrowLeft' && dir < 0);
+      target = towardsChildren ? childrenOf(node)[0] || null : node._parent;
+    }
+    if (target) { setSelected(target.id); revealNode(target.id); }
+  }
+
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !lightbox.hidden) { lightbox.hidden = true; return; }
     const t = e.target;
-    if (!currentMap || (t instanceof Element && t.closest('input, textarea'))) return;
+    if (t instanceof Element && t.closest('input, textarea')) return;
+    if (!currentMap) return;
+    if (editingId != null) { handleEditKey(e); return; }
+
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      if (e.shiftKey) redo(); else undo();
+      return;
+    }
+    if (mod && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      dirty = true;
+      saveNow();
+      return;
+    }
+    if (mod) return;
+
+    const node = selectedNode();
+
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      addChild(node || currentMap.root);
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!node) { setSelected(currentMap.root.id); return; }
+      addSibling(node);
+      return;
+    }
+    if (e.key === 'F2' && node) { e.preventDefault(); startEditing(node.id); return; }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && node) {
+      e.preventDefault();
+      deleteNode(node);
+      return;
+    }
+    if (e.key === 'Escape') { setSelected(null); return; }
+    if (e.key.startsWith('Arrow') && node) {
+      e.preventDefault();
+      if (e.altKey) reorderNode(node, e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0);
+      else navigate(e.key);
+      return;
+    }
+
+    // with a node selected, typing replaces its text — the MindMeister habit
+    if (node && e.key.length === 1 && !e.altKey) {
+      e.preventDefault();
+      startEditing(node.id, e.key);
+      return;
+    }
+
     const vp = viewportSize();
     if (e.key === '+' || e.key === '=') zoomAt(vp.width / 2, vp.height / 2, 1.2);
     else if (e.key === '-' || e.key === '_') zoomAt(vp.width / 2, vp.height / 2, 1 / 1.2);
@@ -725,7 +1687,8 @@
   // Opening a folder
   // ===========================================================================================
   async function loadDirectory(handle) {
-    fileTree = await scanDirectoryHandle(handle, handle.name);
+    rootDirHandle = handle;
+    fileTree = await scanDirectoryHandle(handle, handle.name, []);
     renderSidebar();
   }
 
@@ -735,15 +1698,18 @@
       return;
     }
     try {
-      const handle = await window.showDirectoryPicker();
+      // ask for write access up front so autosave does not stall on a prompt
+      const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
       await idbSet('dirHandle', handle);
       await loadDirectory(handle);
     } catch (err) {
       if (err.name !== 'AbortError') console.error(err);
     }
   }
-  openFolderBtn.addEventListener('click', pickFolder);
-  openFolderBtn2.addEventListener('click', pickFolder);
+  $('openFolderBtn').addEventListener('click', pickFolder);
+  $('openFolderBtn2').addEventListener('click', pickFolder);
+  $('newMapBtn').addEventListener('click', createNewMap);
+  $('newMapBtn2').addEventListener('click', createNewMap);
 
   // ===========================================================================================
   // Drag & drop fallback
@@ -776,6 +1742,7 @@
       alert('В перетащенных файлах нет карт .mind');
       return;
     }
+    rootDirHandle = null;   // dropped entries carry no writable handles
     fileTree = roots.length === 1 && roots[0].type === 'folder'
       ? roots[0]
       : { type: 'folder', name: 'Перетащенные файлы', children: roots };
@@ -790,7 +1757,7 @@
     try {
       const handle = await idbGet('dirHandle');
       if (handle) {
-        const perm = await handle.queryPermission({ mode: 'read' });
+        const perm = await handle.queryPermission({ mode: 'readwrite' });
         if (perm === 'granted') {
           await loadDirectory(handle);
         } else {
@@ -800,7 +1767,7 @@
           btn.style.margin = '8px 4px';
           btn.textContent = 'Восстановить доступ к папке «' + handle.name + '»';
           btn.addEventListener('click', async () => {
-            const p = await handle.requestPermission({ mode: 'read' });
+            const p = await handle.requestPermission({ mode: 'readwrite' });
             if (p === 'granted') { await idbSet('dirHandle', handle); await loadDirectory(handle); }
           });
           sidebarTree.appendChild(btn);
@@ -816,6 +1783,45 @@
   window.__mindViewerLoadFromUrl = async function (url, title, crumb) {
     const res = await fetch(url);
     const blob = await res.blob();
+    currentFileNode = { type: 'file', name: title + '.mind', path: [] };
     await loadMapFromBlob(blob, title, crumb);
+  };
+  window.__mindViewerNewMap = function (title) {
+    currentImages = {}; currentImageSizes = {}; currentZip = null;
+    currentFileNode = { type: 'file', name: title + '.mind', path: [] };
+    currentMap = blankMap(title);
+    collapsed = new Set(); undoStack = []; redoStack = [];
+    selectedId = null; editingId = null; dirty = false;
+    renderMapUI(title, 'Тест');
+    setSelected(currentMap.root.id);
+  };
+  // lets the tests stand in for the File System Access API, which no automation
+  // can drive because its pickers are native dialogs
+  window.__mindViewerMockStorage = function (rootHandle, fileHandle, path, name) {
+    rootDirHandle = rootHandle;
+    currentFileNode = { type: 'file', name, handle: fileHandle, dirHandle: rootHandle, path: path || [] };
+    backedUp.clear();
+  };
+  window.__mindViewerRoundTrip = async function () {
+    const blob = await buildMindBlob();
+    const zip = await JSZip.loadAsync(blob);
+    const json = await zip.file('map.json').async('string');
+    const parsed = JSON.parse(json);
+    return {
+      size: blob.size,
+      entries: Object.keys(zip.files),
+      title: parsed.root.title,
+      kids: (parsed.root.children || []).length,
+      leakedInternals: json.indexOf('"_parent"') >= 0 || json.indexOf('"_el"') >= 0,
+    };
+  };
+  window.__mindViewerState = function () {
+    return {
+      title: currentMap && currentMap.root.title,
+      nodes: currentMap ? collectVisible(currentMap.root).length : 0,
+      selectedId, editingId, dirty,
+      undo: undoStack.length, redo: redoStack.length,
+      json: currentMap ? serializeMap() : null,
+    };
   };
 })();
