@@ -71,6 +71,7 @@
   const lightboxImg = $('lightboxImg');
   const saveStatusEl = $('saveStatus');
   const inspector = $('inspector');
+  const dropMark = $('dropMark');
 
   // ---------------------------------------------------------------------
   // state
@@ -100,6 +101,7 @@
   let saveTimer = null, saving = false, saveQueued = false;
   const backedUp = new Set();    // files already copied into _backup this session
   let dragNode = null, dropTargetEl = null;
+  let dropPlan = null;           // куда встанет узел: {parent, index, anchor, after, into, el}
   // the style panel is a mode the user turns on, not something selection opens
   let inspectorOpen = false;
 
@@ -471,22 +473,42 @@
     markDirty();
   }
 
-  function moveNode(node, newParent) {
-    if (!node._parent || node === newParent) return;
-    if (isDescendant(newParent, node)) return;   // cannot become a child of itself
-    pushUndo();
+  // Переносит узел к новому родителю на конкретное место среди его детей.
+  // index считается по списку ДО изъятия узла из старого места; null означает
+  // «в конец» — так узел просто становится ребёнком новой ветки.
+  function moveNodeTo(node, newParent, index) {
     const old = node._parent;
-    old.children.splice(old.children.indexOf(node), 1);
-    reindexRanks(old);
+    if (!old || node === newParent) return;
+    if (isDescendant(newParent, node)) return;   // cannot become a child of itself
     if (!newParent.children) newParent.children = [];
-    newParent.children.push(node);
-    node.pos = newParent === currentMap.root ? [sideForNewRootChild() * 260, 0] : [null, null];
+    const from = old.children.indexOf(node);
+    let at = index == null ? newParent.children.length : index;
+    if (old === newParent) {
+      if (at === from || at === from + 1) return;   // то же самое место — ничего не делаем
+      if (at > from) at--;                          // после изъятия всё правее съезжает влево
+    }
+    at = clamp(at, 0, newParent.children.length);
+    pushUndo();
+    old.children.splice(from, 1);
+    reindexRanks(old);
+    newParent.children.splice(at, 0, node);
+    if (newParent === currentMap.root) {
+      // сторону берём у соседа, рядом с которым встали, иначе балансируем как при создании
+      const nb = index == null ? null : (newParent.children[at - 1] || newParent.children[at + 1]);
+      node.pos = [(nb ? sideOf(nb) : sideForNewRootChild()) * 260, 0];
+    } else {
+      node.pos = [null, null];
+    }
     reindexRanks(newParent);
     touch(node); touch(old); touch(newParent);
     collapsed.delete(newParent.id);
     drawAll();
     setSelected(node.id);
     markDirty();
+  }
+
+  function moveNode(node, newParent) {
+    moveNodeTo(node, newParent, null);
   }
 
   function reorderNode(node, delta) {
@@ -1042,8 +1064,10 @@
   }
 
   // ===========================================================================================
-  // Drag a node onto another one to re-parent it
+  // Drag a node: onto another one to re-parent it, between two to reorder
   // ===========================================================================================
+  const DROP_EDGE = 0.32;        // доля высоты узла сверху и снизу — зона «встать соседом»
+
   function attachNodeDrag(el, node) {
     el.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
@@ -1051,33 +1075,68 @@
       if (e.target.closest('.toggle, .add-child, .node-link, .node-thumb')) return;
       if (!node._parent) return;                               // the root stays put
       const start = { x: e.clientX, y: e.clientY };
-      let active = false;
+      const pid = e.pointerId;
+      let active = false, ghost = null, source = null;
 
       const move = (ev) => {
+        if (ev.pointerId !== pid) return;      // чужой палец в этот жест не вмешивается
         if (!active) {
           if (Math.abs(ev.clientX - start.x) + Math.abs(ev.clientY - start.y) < 5) return;
+          if (dragNode) return;                // один узел за раз
           active = true;
           dragNode = node;
-          el.classList.add('drag-source');
+          // правка соседнего узла коммитится в capture-фазе и пересобирает DOM,
+          // так что элемент берём заново, а не из замыкания
+          source = nodeEls.get(node.id) || el;
+          ghost = makeGhost(source, ev.clientX, ev.clientY);
+          source.classList.add('drag-source');
         }
+        moveGhost(ghost, ev.clientX, ev.clientY);
         markDropTarget(ev.clientX, ev.clientY, node);
       };
-      const up = () => {
+      const finish = (plan) => {
         window.removeEventListener('pointermove', move);
         window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', cancel);
         if (!active) return;
-        el.classList.remove('drag-source');
-        const target = dropTargetEl;
+        source.classList.remove('drag-source');
+        if (ghost && ghost.el.parentNode) ghost.el.parentNode.removeChild(ghost.el);
         clearDropTarget();
         dragNode = null;
-        if (target) {
-          const targetNode = findNode(idFromEl(target));
-          if (targetNode) moveNode(node, targetNode);
-        }
+        if (plan) moveNodeTo(node, plan.parent, plan.into ? null : plan.index);
       };
+      const up = (ev) => { if (!ev || ev.pointerId === pid) finish(dropPlan); };
+      const cancel = (ev) => { if (!ev || ev.pointerId === pid) finish(null); };
       window.addEventListener('pointermove', move);
       window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', cancel);
     });
+  }
+
+  // Копия узла, летящая за курсором. Держим её в том же месте под курсором, за
+  // которое взялись, и в масштабе карты — иначе она прыгает и меняет размер.
+  function makeGhost(el, clientX, clientY) {
+    const r = el.getBoundingClientRect();
+    const ghost = el.cloneNode(true);
+    ghost.classList.add('drag-ghost');
+    ghost.classList.remove('selected', 'editing', 'drag-source');
+    ghost.style.width = el.offsetWidth + 'px';
+    ghost.style.left = '0px';
+    ghost.style.top = '0px';
+    document.body.appendChild(ghost);
+    const g = {
+      el: ghost,
+      dx: clientX - (r.left + r.width / 2),
+      dy: clientY - (r.top + r.height / 2),
+    };
+    moveGhost(g, clientX, clientY);
+    return g;
+  }
+
+  function moveGhost(g, clientX, clientY) {
+    if (!g) return;
+    g.el.style.transform =
+      `translate(${clientX - g.dx}px, ${clientY - g.dy}px) translate(-50%, -50%) scale(${scale})`;
   }
 
   function idFromEl(el) {
@@ -1086,26 +1145,60 @@
     return null;
   }
 
-  function markDropTarget(clientX, clientY, dragged) {
+  // Верх и низ узла означают «встать его соседом», середина — «стать его
+  // ребёнком». У корня соседей нет, поэтому в него можно только вложить.
+  function planDrop(clientX, clientY, dragged) {
     const hit = document.elementFromPoint(clientX, clientY);
     const nodeEl = hit && hit.closest ? hit.closest('.node') : null;
-    let ok = null;
-    if (nodeEl) {
-      const target = findNode(idFromEl(nodeEl));
-      if (target && target !== dragged && target !== dragged._parent && !isDescendant(target, dragged)) {
-        ok = nodeEl;
-      }
+    if (!nodeEl) return null;
+    const target = findNode(idFromEl(nodeEl));
+    if (!target || target === dragged || isDescendant(target, dragged)) return null;
+
+    const r = nodeEl.getBoundingClientRect();
+    const zone = r.height ? (clientY - r.top) / r.height : 0.5;
+    const parent = target._parent;
+    if (parent && (zone < DROP_EDGE || zone > 1 - DROP_EDGE)) {
+      const after = zone > 0.5;
+      return {
+        parent,
+        index: parent.children.indexOf(target) + (after ? 1 : 0),
+        anchor: target, after, el: nodeEl,
+      };
     }
-    if (ok !== dropTargetEl) {
-      clearDropTarget();
-      dropTargetEl = ok;
+    if (target === dragged._parent) return null;    // уже его ребёнок — вкладывать некуда
+    return { parent: target, index: null, into: true, el: nodeEl };
+  }
+
+  function markDropTarget(clientX, clientY, dragged) {
+    const plan = planDrop(clientX, clientY, dragged);
+    const el = plan && plan.into ? plan.el : null;
+    if (el !== dropTargetEl) {
+      if (dropTargetEl) dropTargetEl.classList.remove('drop-target');
+      dropTargetEl = el;
       if (dropTargetEl) dropTargetEl.classList.add('drop-target');
     }
+    dropPlan = plan;
+    showDropMark(plan && !plan.into ? plan : null);
+  }
+
+  function showDropMark(plan) {
+    const L = plan ? layoutById.get(plan.anchor.id) : null;
+    if (!L) { dropMark.hidden = true; return; }
+    const y = L.cy + (plan.after ? 1 : -1) * (L.h / 2 + V_GAP / 2);
+    // шире узла, чтобы концы полосы торчали из-под летящей копии
+    const over = 18 / scale;
+    dropMark.style.left = (L.cx - L.w / 2 - over) + 'px';
+    dropMark.style.top = y + 'px';
+    dropMark.style.width = (L.w + over * 2) + 'px';
+    dropMark.style.height = (3 / scale) + 'px';   // полоса лежит внутри масштабируемого слоя
+    dropMark.hidden = false;
   }
 
   function clearDropTarget() {
     if (dropTargetEl) dropTargetEl.classList.remove('drop-target');
     dropTargetEl = null;
+    dropPlan = null;
+    showDropMark(null);
   }
 
   // ===========================================================================================
@@ -1543,11 +1636,32 @@
     applyTransform();
   }
 
+  // deltaMode: 0 — пиксели (трекпад и почти все мыши), 1 — строки, 2 — экраны
+  function wheelPixels(delta, mode) {
+    if (mode === 1) return delta * 16;
+    if (mode === 2) return delta * viewportSize().height;
+    return delta;
+  }
+
+  // Трекпад присылает и прокрутку двумя пальцами, и щипок одним и тем же
+  // событием wheel — щипок отличается выставленным ctrlKey (браузер добавляет
+  // его сам). Поэтому: два пальца двигают холст, щипок масштабирует. Ctrl/Cmd
+  // с колесом тоже масштабирует — для обычной мыши.
   viewport.addEventListener('wheel', (e) => {
     e.preventDefault();
-    const rect = viewport.getBoundingClientRect();
-    const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-    zoomAt(e.clientX - rect.left, e.clientY - rect.top, factor);
+    if (e.ctrlKey || e.metaKey) {
+      const rect = viewport.getBoundingClientRect();
+      // Щипок присылает много мелких дельт, а щелчок колеса — одну крупную
+      // (около 100). Обрезаем её, иначе один щелчок с Ctrl прыгает втрое.
+      const d = clamp(wheelPixels(e.deltaY, e.deltaMode), -20, 20);
+      const factor = Math.exp(-d * 0.01);   // экспонента даёт плавный и обратимый шаг
+      zoomAt(e.clientX - rect.left, e.clientY - rect.top, factor);
+      return;
+    }
+    viewToken++;
+    panX -= wheelPixels(e.deltaX, e.deltaMode);
+    panY -= wheelPixels(e.deltaY, e.deltaMode);
+    applyTransform();
   }, { passive: false });
 
   let dragging = false, dragStart = null;

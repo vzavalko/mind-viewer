@@ -156,6 +156,18 @@ body{ background: var(--canvas-bg); color:#1b1b1f; overflow:hidden; }
 .node.drop-target{ box-shadow: 0 0 0 3px var(--accent-pink); }
 /* the ghost must not swallow elementFromPoint while looking for a drop target */
 .node.drag-source{ opacity:.45; pointer-events:none; }
+/* копия узла, летящая за курсором; масштаб карты ей проставляется из скрипта */
+.node.drag-ghost{
+  position:fixed; z-index:60; margin:0; max-width:none; pointer-events:none;
+  /* полупрозрачная: копия висит ровно там, куда встанет узел, и не должна
+     закрывать полосу вставки под собой */
+  opacity:.72; box-shadow:0 12px 30px rgba(20,20,40,.3);
+}
+/* куда узел встанет, если отпустить между соседями */
+#dropMark{
+  position:absolute; transform:translateY(-50%); pointer-events:none;
+  background: var(--accent-pink); border-radius:2px;
+}
 .node .node-body{ display:flex; align-items:center; gap:7px; }
 .node .node-body.with-thumb{ flex-direction:column; align-items:stretch; gap:6px; }
 .node .node-text{ white-space:pre-line; overflow-wrap:anywhere; }
