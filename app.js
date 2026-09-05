@@ -70,7 +70,6 @@
   const lightbox = $('lightbox');
   const lightboxImg = $('lightboxImg');
   const saveStatusEl = $('saveStatus');
-  const hintBar = $('hintBar');
   const inspector = $('inspector');
 
   // ---------------------------------------------------------------------
@@ -101,6 +100,8 @@
   let saveTimer = null, saving = false, saveQueued = false;
   const backedUp = new Set();    // files already copied into _backup this session
   let dragNode = null, dropTargetEl = null;
+  // the style panel is a mode the user turns on, not something selection opens
+  let inspectorOpen = false;
 
   // layout metrics (in map units — the canvas layer is scaled as a whole)
   const H_GAP = 64;              // horizontal space between a node and its children
@@ -527,7 +528,6 @@
   function renderMapUI(title, crumb) {
     emptyState.style.display = 'none';
     topbar.hidden = false;
-    hintBar.hidden = false;
     mapTitleEl.textContent = title;
     folderCrumbEl.textContent = crumb || 'Мои карты';
     renderStylePalette();          // the swatches come from the open map's theme
@@ -1147,13 +1147,20 @@
     });
   }
 
+  function setInspectorOpen(open) {
+    inspectorOpen = !!open;
+    $('styleBtn').classList.toggle('on', inspectorOpen);
+    try { localStorage.setItem('mv.inspector', inspectorOpen ? '1' : '0'); } catch (e) { /* private mode */ }
+    updateInspector();
+  }
+
   function updateInspector() {
+    inspector.hidden = !inspectorOpen || !currentMap;
+    if (inspector.hidden) return;
     const node = selectedNode();
-    if (!node || !currentMap) {
-      inspector.hidden = true;
-      return;
-    }
-    inspector.hidden = false;
+    $('inspEmpty').hidden = !!node;
+    inspector.querySelector('.insp-body').hidden = !node;
+    if (!node) return;
     const isRoot = !node._parent;
     const eff = styleForNode(node, isRoot);
     const st = node.style || {};
@@ -1174,7 +1181,8 @@
     if (n) fn(n);
   }
 
-  $('inspClose').addEventListener('click', () => setSelected(null));
+  $('inspClose').addEventListener('click', () => setInspectorOpen(false));
+  $('styleBtn').addEventListener('click', () => setInspectorOpen(!inspectorOpen));
   $('boldBtn').addEventListener('click', () => withSelected((n) => {
     setNodeStyle(n, { bold: !styleForNode(n, !n._parent).bold });
   }));
@@ -1706,6 +1714,18 @@
       if (err.name !== 'AbortError') console.error(err);
     }
   }
+  // ===========================================================================================
+  // Sidebar collapse
+  // ===========================================================================================
+  function setSidebarCollapsed(collapsed) {
+    sidebar.classList.toggle('collapsed', !!collapsed);
+    $('sidebarToggle').title = collapsed ? 'Развернуть панель' : 'Свернуть панель';
+    try { localStorage.setItem('mv.sidebar', collapsed ? '0' : '1'); } catch (e) { /* private mode */ }
+  }
+  $('sidebarToggle').addEventListener('click', () => {
+    setSidebarCollapsed(!sidebar.classList.contains('collapsed'));
+  });
+
   $('openFolderBtn').addEventListener('click', pickFolder);
   $('openFolderBtn2').addEventListener('click', pickFolder);
   $('newMapBtn').addEventListener('click', createNewMap);
@@ -1754,6 +1774,12 @@
   // ===========================================================================================
   (async function init() {
     if (!window.showDirectoryPicker) folderApiWarning.hidden = false;
+    try {
+      setSidebarCollapsed(localStorage.getItem('mv.sidebar') === '0');
+      setInspectorOpen(localStorage.getItem('mv.inspector') === '1');
+    } catch (e) {
+      setInspectorOpen(false);
+    }
     try {
       const handle = await idbGet('dirHandle');
       if (handle) {

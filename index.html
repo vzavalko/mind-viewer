@@ -22,16 +22,19 @@
         <path d="M9 21V11l7 6 7-6v10" stroke="#fff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <span class="brand-name">Mind Viewer</span>
+      <button id="sidebarToggle" class="icon-btn" title="Свернуть панель">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none"><rect x="3" y="4.5" width="18" height="15" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M9.5 4.5v15" stroke="currentColor" stroke-width="1.7"/></svg>
+      </button>
     </div>
 
     <div class="sidebar-actions">
-      <button id="newMapBtn" class="btn-primary">
+      <button id="newMapBtn" class="btn-primary" title="Новая карта">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        Новая карта
+        <span>Новая карта</span>
       </button>
-      <button id="openFolderBtn" class="btn-secondary">
+      <button id="openFolderBtn" class="btn-secondary" title="Открыть папку">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
-        Открыть папку
+        <span>Открыть папку</span>
       </button>
       <span id="folderApiWarning" class="hint" hidden>Ваш браузер не поддерживает выбор папки — перетащите файлы .mind в окно.</span>
     </div>
@@ -57,6 +60,9 @@
         <button id="undoBtn" title="Отменить (⌘Z)" disabled>↶</button>
         <button id="redoBtn" title="Повторить (⇧⌘Z)" disabled>↷</button>
         <span class="sep"></span>
+        <button id="styleBtn" title="Оформление узла">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none"><path d="M5 6h14M5 12h14M5 18h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="9" cy="6" r="2.2" fill="currentColor"/><circle cx="15" cy="12" r="2.2" fill="currentColor"/><circle cx="8" cy="18" r="2.2" fill="currentColor"/></svg>
+        </button>
         <button id="expandAllBtn" title="Развернуть всё">⤢</button>
         <button id="collapseAllBtn" title="Свернуть всё">⤡</button>
         <div class="zoom-group">
@@ -73,10 +79,6 @@
         <svg id="connectorsSvg"></svg>
         <div id="nodesLayer"></div>
       </div>
-    </div>
-
-    <div id="hintBar" hidden>
-      <b>Tab</b> — подтема · <b>Enter</b> — соседняя тема · <b>F2</b> — переименовать · <b>Delete</b> — удалить · перетащите узел, чтобы переподчинить
     </div>
 
     <div id="emptyState">
@@ -111,6 +113,9 @@
       <button id="inspClose" aria-label="Закрыть">✕</button>
     </div>
 
+    <div id="inspEmpty" class="insp-empty" hidden>Выберите узел, чтобы изменить его оформление.</div>
+
+    <div class="insp-body">
     <div class="insp-section">
       <div class="insp-label">Стиль</div>
       <div id="stylePalette" class="style-palette"></div>
@@ -150,6 +155,7 @@
 
     <div class="insp-section">
       <button id="deleteNodeBtn" class="btn-danger">Удалить узел</button>
+    </div>
     </div>
   </aside>
 
