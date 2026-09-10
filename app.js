@@ -60,7 +60,8 @@
   const emptyState = $('emptyState');
   const topbar = $('topbar');
   const mapTitleEl = $('mapTitle');
-  const folderCrumbEl = $('folderCrumb');
+  const appEl = $('app');
+  const zenHint = $('zenHint');
   const viewport = $('viewport');
   const canvasLayer = $('canvasLayer');
   const svg = $('connectorsSvg');
@@ -303,7 +304,8 @@
     undoStack = []; redoStack = [];
     selectedId = null; editingId = null;
     dirty = false;
-    setStatus(currentFileNode && currentFileNode.handle ? 'Все изменения сохранены' : 'Только чтение');
+    if (currentFileNode && currentFileNode.handle) setStatus('Все изменения сохранены', 'saved');
+    else setStatus('Только чтение — папка не открыта', 'readonly');
     renderMapUI(title, crumb);
   }
 
@@ -547,11 +549,12 @@
   // ===========================================================================================
   // Map rendering
   // ===========================================================================================
+  // crumb остаётся в сигнатуре ради тестовых хуков: путь к папке в шапке больше
+  // не показываем, там только название карты
   function renderMapUI(title, crumb) {
     emptyState.style.display = 'none';
     topbar.hidden = false;
     mapTitleEl.textContent = title;
-    folderCrumbEl.textContent = crumb || 'Мои карты';
     renderStylePalette();          // the swatches come from the open map's theme
     updateHistoryButtons();
     drawAll();
@@ -1318,10 +1321,24 @@
   // ===========================================================================================
   // Saving
   // ===========================================================================================
+  // Значки состояния сохранения. Текст уходит в title: подпись в шапке спорила
+  // с названием карты, а знать, что именно случилось, всё равно надо.
+  const STATUS_ICONS = {
+    saved: '<circle cx="12" cy="12" r="8.5"/><path d="M8.4 12.3l2.5 2.4 4.7-5"/>',
+    saving: '<path d="M12 3.5a8.5 8.5 0 1 1-8.5 8.5" stroke-linecap="round"/>',
+    dirty: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.2" fill="currentColor" stroke="none"/>',
+    error: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.6v5" stroke-linecap="round"/><circle cx="12" cy="16.2" r="1" fill="currentColor" stroke="none"/>',
+    readonly: '<path d="M2.6 12S6.4 5.8 12 5.8 21.4 12 21.4 12 17.6 18.2 12 18.2 2.6 12 2.6 12Z"/><circle cx="12" cy="12" r="2.6"/>',
+  };
+
   function setStatus(text, kind) {
-    saveStatusEl.textContent = text || '';
-    saveStatusEl.className = 'save-status' + (kind ? ' ' + kind : '');
-    saveStatusEl.style.cursor = kind === 'error' ? 'pointer' : '';
+    const key = STATUS_ICONS[kind] ? kind : 'saved';
+    saveStatusEl.className = 'save-status ' + key;
+    saveStatusEl.title = text || '';
+    saveStatusEl.setAttribute('aria-label', text || '');
+    saveStatusEl.innerHTML =
+      '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+      'stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">' + STATUS_ICONS[key] + '</svg>';
   }
 
   function markDirty() {
@@ -1390,7 +1407,7 @@
     }
     if (saving) { saveQueued = true; return; }
     saving = true;
-    setStatus('Сохранение…');
+    setStatus('Сохранение…', 'saving');
     try {
       if (!(await ensureWritePermission(handle))) {
         setStatus('Нужно разрешение на запись — нажмите здесь', 'error');
@@ -1403,7 +1420,7 @@
       await w.close();
       dirty = false;
       const t = new Date();
-      setStatus('Сохранено в ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0'));
+      setStatus('Сохранено в ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0'), 'saved');
     } catch (err) {
       console.error(err);
       setStatus('Ошибка сохранения: ' + err.message, 'error');
@@ -1523,7 +1540,7 @@
       await w.write(blob);
       await w.close();
       dirty = false;
-      setStatus('Сохранено');
+      setStatus('Сохранено', 'saved');
     } catch (err) {
       console.error(err);
       alert('Не удалось создать файл: ' + err.message);
@@ -1746,6 +1763,12 @@
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !lightbox.hidden) { lightbox.hidden = true; return; }
+    // ⌘\ работает всегда — и без карты, и в поиске, и посреди правки узла
+    if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
+      e.preventDefault();
+      setZen(!appEl.classList.contains('zen'));
+      return;
+    }
     const t = e.target;
     if (t instanceof Element && t.closest('input, textarea')) return;
     if (!currentMap) return;
@@ -1839,6 +1862,32 @@
   $('sidebarToggle').addEventListener('click', () => {
     setSidebarCollapsed(!sidebar.classList.contains('collapsed'));
   });
+
+  // ===========================================================================================
+  // Zen: ⌘\ убирает все панели, остаётся холст
+  // ===========================================================================================
+  let zenHintTimer = null;
+
+  function setZen(on) {
+    if (appEl.classList.contains('zen') === !!on) return;
+    // панели меняют размер вьюпорта, поэтому карта уехала бы по экрану —
+    // компенсируем сдвигом панорамы на столько же
+    const before = viewport.getBoundingClientRect();
+    appEl.classList.toggle('zen', !!on);
+    const after = viewport.getBoundingClientRect();
+    panX += before.left - after.left;
+    panY += before.top - after.top;
+    applyTransform();
+
+    clearTimeout(zenHintTimer);
+    zenHint.hidden = true;
+    if (on) {
+      // перезапускаем анимацию: без reflow второй показ подсказки не сыграет
+      void zenHint.offsetWidth;
+      zenHint.hidden = false;
+      zenHintTimer = setTimeout(() => { zenHint.hidden = true; }, 2400);
+    }
+  }
 
   $('openFolderBtn').addEventListener('click', pickFolder);
   $('openFolderBtn2').addEventListener('click', pickFolder);

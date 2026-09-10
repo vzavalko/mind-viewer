@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mind Viewer</title>
+<title>Alhim Mind</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -19,9 +20,9 @@
             <stop offset="1" stop-color="#7c4dff"/>
           </linearGradient>
         </defs>
-        <path d="M9 21V11l7 6 7-6v10" stroke="#fff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M9.4 22 16 10l6.6 12M12.1 18.2h7.8" stroke="#fff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
-      <span class="brand-name">Mind Viewer</span>
+      <span class="brand-name">Alhim Mind</span>
       <button id="sidebarToggle" class="icon-btn" title="Свернуть панель">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none"><rect x="3" y="4.5" width="18" height="15" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M9.5 4.5v15" stroke="currentColor" stroke-width="1.7"/></svg>
       </button>
@@ -52,11 +53,11 @@
 
     <div id="topbar" hidden>
       <div class="topbar-title">
-        <span id="folderCrumb" class="crumb"></span>
         <h1 id="mapTitle">—</h1>
       </div>
       <div class="topbar-actions">
-        <span id="saveStatus" class="save-status"></span>
+        <!-- иконка состояния сохранения; подпись живёт в title, чтобы не шуметь в шапке -->
+        <span id="saveStatus" class="save-status" role="status"></span>
         <button id="undoBtn" title="Отменить (⌘Z)" disabled>↶</button>
         <button id="redoBtn" title="Повторить (⇧⌘Z)" disabled>↷</button>
         <span class="sep"></span>
@@ -92,7 +93,7 @@
             <stop offset="1" stop-color="#7c4dff"/>
           </linearGradient>
         </defs>
-        <path d="M9 21V11l7 6 7-6v10" stroke="#fff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M9.4 22 16 10l6.6 12M12.1 18.2h7.8" stroke="#fff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <h2>Карты MindMeister</h2>
       <p>Откройте папку с файлами <code>.mind</code>, чтобы читать и редактировать свои карты — или создайте новую с нуля.</p>
@@ -106,6 +107,9 @@
     <div id="dropOverlay" hidden>
       <div class="drop-box">Отпустите, чтобы загрузить .mind файлы</div>
     </div>
+
+    <!-- подсказка при уходе в режим без панелей: иначе вернуть их нечем -->
+    <div id="zenHint" hidden>Панели скрыты · <b>⌘\</b> вернуть</div>
 
   </main>
 

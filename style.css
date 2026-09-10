@@ -109,9 +109,8 @@ body{ background: var(--canvas-bg); color:#1b1b1f; overflow:hidden; }
   padding: 0 18px; border-bottom: 1px solid #ececf2; background:#fff;
 }
 #topbar[hidden]{ display:none; }
-.topbar-title{ display:flex; flex-direction:column; justify-content:center; gap:1px; min-width:0; }
-.crumb{ font-size:11px; color:#9494a8; text-transform:uppercase; letter-spacing:.04em; }
-#mapTitle{ font-size:15px; margin:0; font-weight:700; color:#1b1b1f; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:34vw; }
+.topbar-title{ display:flex; align-items:center; min-width:0; }
+#mapTitle{ font-size:18px; margin:0; font-weight:700; color:#1b1b1f; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:34vw; letter-spacing:-.01em; }
 .topbar-actions{ display:flex; align-items:center; gap:8px; }
 .topbar-actions button{
   background:#f2f2f7; border:none; border-radius:8px; width:32px; height:32px;
@@ -128,9 +127,35 @@ body{ background: var(--canvas-bg); color:#1b1b1f; overflow:hidden; }
 .zoom-group button{ background:transparent; }
 #zoomLevel{ font-size:12px; width:44px; text-align:center; color:#5a5a6e; }
 
-.save-status{ font-size:12px; color:#9494a8; white-space:nowrap; }
-.save-status.dirty{ color:#c47b00; }
-.save-status.error{ color:#c0392b; }
+/* Состояние сохранения — значок, а не подпись: в шапке он не должен спорить
+   с названием карты. Что именно случилось, говорит подсказка в title. */
+.save-status{
+  display:flex; align-items:center; justify-content:center;
+  width:24px; height:24px; flex:none; color:#b6b6c4;
+}
+.save-status svg{ display:block; }
+.save-status.dirty{ color:#d9a12b; }
+.save-status.saving{ color:#b6b6c4; }
+.save-status.saving svg{ animation: statusSpin 1s linear infinite; }
+.save-status.error{ color:#e0463a; cursor:pointer; }
+.save-status.error:hover{ color:#c0392b; }
+@keyframes statusSpin{ to{ transform: rotate(360deg); } }
+
+/* ---------- Режим без панелей (⌘\) ---------- */
+#app.zen{ --topbar-h: 0px; }
+#app.zen #sidebar,
+#app.zen #topbar,
+#app.zen #inspector{ display:none; }
+
+#zenHint{
+  position:absolute; left:50%; bottom:24px; transform:translateX(-50%);
+  background:rgba(20,20,31,.86); color:#e7e7ee; font-size:12.5px;
+  padding:8px 14px; border-radius:999px; pointer-events:none;
+  animation: zenFade 2.4s ease forwards;
+}
+#zenHint[hidden]{ display:none; }
+#zenHint b{ font-weight:600; }
+@keyframes zenFade{ 0%{opacity:0} 12%{opacity:1} 70%{opacity:1} 100%{opacity:0} }
 
 #viewport{ position:absolute; inset: var(--topbar-h) 0 0 0; overflow:hidden; cursor:grab; }
 #viewport.grabbing{ cursor:grabbing; }
