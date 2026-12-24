@@ -844,7 +844,7 @@
       }
       if (own.text) el.style.color = own.text;
       // жирность на экране должна совпадать с styleForNode: по ней правка узла
-      // решает, что записать в файл. У корня свои 600 из CSS — это тоже «жирный».
+      // решает, что записать в файл. У корня свои 700 из CSS — это тоже «жирный».
       const boldSet = node.style && node.style.bold != null;
       if (boldSet || (st.bold && !isRoot)) el.style.fontWeight = st.bold ? '700' : '400';
     } else {
@@ -930,8 +930,11 @@
       const toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.className = 'toggle';
-      toggle.textContent = isClosed ? String(descendantCount(node)) : '−';
-      toggle.title = isClosed ? 'Развернуть' : 'Свернуть';
+      // минус — рисунком: знак из шрифта стоит по базовой линии и сползает из центра
+      if (isClosed) toggle.textContent = String(descendantCount(node));
+      else toggle.innerHTML = '<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2 5h6"/></svg>';
+      // без title: всплывающая подсказка мешает на холсте
+      toggle.setAttribute('aria-label', isClosed ? 'Развернуть' : 'Свернуть');
       toggle.addEventListener('click', (e) => {
         e.stopPropagation();
         if (collapsed.has(node.id)) collapsed.delete(node.id);
@@ -1021,8 +1024,24 @@
   // inline editing can reflow the map on every keystroke without throwing away
   // the element that currently holds the caret.
   const LINKS_PER_PATH = 24;
+
+  // Текст в несколько строк растягивает узел до max-width, и по бокам остаётся пустота.
+  // Главному узлу ужимаем ширину до самой длинной строки — сам CSS этого не умеет.
+  function hugRootText() {
+    const el = nodeEls.get(currentMap.root.id);
+    const txt = el && el.querySelector('.node-body:not(.with-thumb) .node-text');
+    if (!txt) return;
+    txt.style.width = '';
+    const zoom = txt.getBoundingClientRect().width / txt.offsetWidth;
+    const range = document.createRange();
+    range.selectNodeContents(txt);
+    const w = Math.ceil(range.getBoundingClientRect().width / zoom) + 1;
+    if (w > 1 && w < txt.offsetWidth) txt.style.width = w + 'px';
+  }
+
   function relayout() {
     if (!currentMap || !nodeEls.size) return;
+    hugRootText();
     const visible = collectVisible(currentMap.root);
 
     const boxes = new Map();
@@ -1680,14 +1699,13 @@
     setFold($('linkBox'), $('linkBtn'), id != null);
   }
 
+  // главный узел по умолчанию центрован, остальные — по левому краю
+  function defaultAlign(node) { return node._parent ? 'left' : 'center'; }
+
   function updateInspector() {
-    inspector.hidden = !inspectorOpen || !currentMap;
+    const node = currentMap && selectedNode();
+    inspector.hidden = !inspectorOpen || !node;
     if (inspector.hidden) return;
-    const node = selectedNode();
-    $('inspEmpty').hidden = !!node;
-    inspector.querySelector('.insp-body').hidden = !node;
-    inspector.querySelector('.insp-foot').hidden = !node;
-    if (!node) return;
     const isRoot = !node._parent;
     const eff = styleForNode(node, isRoot);
     const st = node.style || {};
@@ -1702,7 +1720,7 @@
     press($('capsBtn'), st.caps);
     const themeStyle = (currentMap.theme || {})[isRoot ? 'root_style' : 'nodes_style'];
     pick('sizeSeg', 'size', String(st.fontSize || (themeStyle && themeStyle.fontSize) || 100));
-    pick('alignSeg', 'align', st.align || 'left');
+    pick('alignSeg', 'align', st.align || defaultAlign(node));
     pick('shapeSeg', 'shape', eff.pill ? 'pill' : 'box');
     markDots($('textDots'), look && (st.color || null) === look.ink ? '' : st.color, eff.color);
     markDots($('fillDots'), look ? '' : st.backgroundColor, eff.background);
@@ -1737,7 +1755,7 @@
     if (b && b.getAttribute('aria-pressed') !== 'true') withSelected((n) => apply(n, b.dataset));
   });
   onPick('sizeSeg', (n, d) => setNodeStyle(n, { fontSize: Number(d.size) }));
-  onPick('alignSeg', (n, d) => setNodeStyle(n, { align: d.align === 'left' ? null : d.align }));
+  onPick('alignSeg', (n, d) => setNodeStyle(n, { align: d.align === defaultAlign(n) ? null : d.align }));
   onPick('shapeSeg', (n, d) => setNodeStyle(n, { boxStyle: d.shape === 'pill' ? 'pill' : null }));
   $('linkBtn').addEventListener('click', () => withSelected((n) => {
     const open = linkOpenFor !== n.id;
@@ -2457,6 +2475,8 @@
   (async function init() {
     if (!window.showDirectoryPicker) folderApiWarning.hidden = false;
     setTheme(document.documentElement.dataset.theme);
+    // вшитый шрифт приезжает позже первой отрисовки, а размеры узлов уже измерены по запасному
+    document.fonts.addEventListener('loadingdone', () => relayout());
     try {
       setSidebarCollapsed(localStorage.getItem('mv.sidebar') === '0');
       setInspectorOpen(localStorage.getItem('mv.inspector') === '1');
