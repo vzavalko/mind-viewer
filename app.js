@@ -859,6 +859,9 @@
     });
     el.addEventListener('dblclick', (e) => {
       e.stopPropagation();
+      // узел уже правят — двойной клик выделяет слово, как в любом редакторе;
+      // startEditing выделил бы весь текст заново
+      if (editingId === node.id) return;
       startEditing(node.id);
     });
     attachNodeDrag(el, node);

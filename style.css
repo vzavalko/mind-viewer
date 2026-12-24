@@ -582,6 +582,12 @@ button{ font-family: inherit; }
   & .btn-primary{ box-shadow:0 6px 22px rgba(109,61,245,.32); }
 }
 
+/* системное выделение текста на тёмных узлах почти не видно */
+:root[data-theme="dark"] .node .node-text::selection,
+:root[data-theme="dark"] .node .node-text *::selection,
+:root[data-theme="light"] .root-node .node-text::selection,
+:root[data-theme="light"] .root-node .node-text *::selection{ background:rgba(255,255,255,.88); color:#24124f; }
+
 :root[data-theme="dark"]{
   & .node{
     --n-bg:linear-gradient(180deg, rgba(255,255,255,.085), rgba(255,255,255,.045)); --n-line:rgba(255,255,255,.13);
