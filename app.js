@@ -126,6 +126,8 @@
   let dropPlan = null;           // куда встанет узел: {parent, index, anchor, after, into, el}
   // the style panel is a mode the user turns on, not something selection opens
   let inspectorOpen = false;
+  let themeId = 'classic';       // внешний вид приложения; в файл карты не пишется
+  let linkPaths = new Map();     // id узла -> d линии, ведущей к нему от родителя
 
   // layout metrics (in map units — the canvas layer is scaled as a whole)
   const H_GAP = 64;              // horizontal space between a node and its children
@@ -616,8 +618,9 @@
     const bg = hex(st.backgroundColor, isRoot ? hex(themeStyle && themeStyle.backgroundColor, null) : null);
     let color = hex(st.color, hex(themeTextColor, '3D474D'));
     // themes give the root white text for its coloured pill; on a bare white
-    // node that would be invisible
-    if (!bg && color.toLowerCase() === '#ffffff') color = '#3d474d';
+    // node that would be invisible — как и любой почти белый цвет, который
+    // подобрали в тёмной теме
+    if (!bg && contrast(rgbOf(color) || [0, 0, 0], [255, 255, 255]) < 1.5) color = '#3d474d';
     return {
       color,
       background: bg || '#ffffff',
@@ -632,12 +635,76 @@
     };
   }
 
+  // --- цвета узлов в светлой и тёмной темах ------------------------------------------------
+  // Вид узлов задаёт CSS; скрипту остаётся то, что зависит от файла: цвета,
+  // выставленные узлу вручную. surface — примерный цвет стекла вместе с фоном
+  // под ним (худший для чтения случай), по нему подбираем контраст текста.
+  const LOOKS = {
+    light: { surface: [226, 219, 252], root: [34, 26, 56], tintShare: 0.46, tintBase: [255, 255, 255], ink: [26, 20, 48] },
+    dark: { surface: [88, 70, 160], root: [108, 62, 235], tintShare: 0.3, tintBase: [52, 40, 96], ink: [241, 236, 255] },
+  };
+  const rgbOf = (v) => {
+    const m = /^#?([0-9a-f]{6})$/i.exec(v || '');
+    return m ? [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16)) : null;
+  };
+  const mixRgb = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
+  const chroma = (c) => (Math.max(...c) - Math.min(...c)) / 255;
+  const luminance = (c) => {
+    const [r, g, b] = c.map((v) => {
+      const x = v / 255;
+      return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (a, b) => {
+    const x = luminance(a), y = luminance(b);
+    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+  };
+  // сдвигает цвет к белому или чёрному, пока он не станет читаемым на фоне
+  function readable(color, surface, min) {
+    const white = [255, 255, 255], black = [0, 0, 0];
+    const to = contrast(white, surface) >= contrast(black, surface) ? white : black;
+    let out = color;
+    for (let t = 0.1; contrast(out, surface) < min && t <= 1.001; t += 0.1) out = mixRgb(color, to, t);
+    return out;
+  }
+
+  // Цвета узла поверх темы: {tint, text, line}, где null — «как решила тема».
+  function themedColors(node, isRoot) {
+    const look = LOOKS[themeId];
+    const st = node.style || {};
+    const css = (c) => (c ? `rgb(${c.join(' ')})` : null);
+
+    // белая заливка у MindMeister означает «без заливки»
+    let tint = rgbOf(st.backgroundColor);
+    if (tint && luminance(tint) > 0.93) tint = null;
+    // чёрный и тёмно-синий на тёмном фоне не видны — осветляем
+    if (tint && themeId === 'dark') {
+      for (let i = 0; i < 6 && luminance(tint) < 0.14; i++) tint = mixRgb(tint, [255, 255, 255], 0.18);
+    }
+    const surface = tint ? mixRgb(look.tintBase, tint, look.tintShare) : (isRoot ? look.root : look.surface);
+
+    // серый текст — это «обычный», его цвет берём у темы; цветной сохраняем,
+    // но следим, чтобы он читался
+    const own = rgbOf(st.color);
+    let text = own && chroma(own) > 0.14 ? readable(own, surface, 4.5) : null;
+    if (!text && tint) text = readable(look.ink, surface, 4.5);
+
+    const line = rgbOf(st.line_color);
+    return {
+      tint: tint ? tint.join(' ') : null,
+      text: css(text),
+      line: css(line && readable(line, look.surface, 2)),
+    };
+  }
+
   // links every node back to its parent, which the layout and the connectors
   // need, and makes sure every node has an id to key the layout maps by
   function buildIndex(root) {
     let auto = 0;
     (function walk(node, parent) {
       node._parent = parent;
+      node._depth = parent ? parent._depth + 1 : 0;
       if (node.id == null) node.id = 'n' + (++auto);
       (node.children || []).forEach((c) => walk(c, node));
     })(root, null);
@@ -676,10 +743,25 @@
     const el = document.createElement('div');
     el.className = 'node' + (isRoot ? ' root-node' : '');
     el.dataset.id = String(node.id);
-    el.style.color = st.color;
-    el.style.background = st.background;
-    el.style.borderColor = st.borderColor;
-    el.style.fontWeight = st.bold ? '700' : '400';
+    if (LOOKS[themeId]) {
+      // остальное красит CSS темы по глубине узла
+      const own = themedColors(node, isRoot);
+      el.classList.add('depth-' + Math.min(node._depth, 3));
+      if (own.tint) {
+        el.classList.add('tinted');
+        el.style.setProperty('--tint', own.tint);
+      }
+      if (own.text) el.style.color = own.text;
+      // жирность на экране должна совпадать с styleForNode: по ней правка узла
+      // решает, что записать в файл. У корня свои 600 из CSS — это тоже «жирный».
+      const boldSet = node.style && node.style.bold != null;
+      if (boldSet || (st.bold && !isRoot)) el.style.fontWeight = st.bold ? '700' : '400';
+    } else {
+      el.style.color = st.color;
+      el.style.background = st.background;
+      el.style.borderColor = st.borderColor;
+      el.style.fontWeight = st.bold ? '700' : '400';
+    }
     el.style.fontStyle = st.italic ? 'italic' : 'normal';
     el.style.fontSize = st.fontSize + 'px';
     el._fontSize = st.fontSize;
@@ -911,8 +993,10 @@
     });
     mapBounds = { minX, maxX, minY, maxY };
 
-    const ns = 'http://www.w3.org/2000/svg';
     const frag = document.createDocumentFragment();
+    const themed = !!LOOKS[themeId];
+    let dots = '';
+    linkPaths = new Map();
     visible.forEach((node) => {
       if (!node._parent) return;
       const p = layoutById.get(node._parent.id);
@@ -922,17 +1006,57 @@
       const x1 = p.cx + dir * (p.w / 2), y1 = p.cy;
       const x2 = c.cx - dir * (c.w / 2), y2 = c.cy;
       const bend = Math.abs(x2 - x1) * 0.5;
-      const st = styleForNode(node, false);
-      const path = document.createElementNS(ns, 'path');
-      path.setAttribute('d', `M ${x1} ${y1} C ${x1 + dir * bend} ${y1}, ${x2 - dir * bend} ${y2}, ${x2} ${y2}`);
-      path.setAttribute('stroke', st.lineColor);
-      path.setAttribute('stroke-width', st.lineWidth);
-      path.setAttribute('fill', 'none');
-      path.setAttribute('stroke-linecap', 'round');
+      const d = `M ${x1} ${y1} C ${x1 + dir * bend} ${y1}, ${x2 - dir * bend} ${y2}, ${x2} ${y2}`;
+      const path = svgPath(d);
+      if (themed) {
+        linkPaths.set(node.id, { d, dots: dotAt(x1, y1) + dotAt(x2, y2) });
+        dots += linkPaths.get(node.id).dots;
+        path.setAttribute('class', 'link');
+        const own = themedColors(node, false);
+        if (own.line) path.style.stroke = own.line;
+        if (node.style && node.style.line_width) path.style.strokeWidth = styleForNode(node, false).lineWidth;
+      } else {
+        const st = styleForNode(node, false);
+        path.setAttribute('stroke', st.lineColor);
+        path.setAttribute('stroke-width', st.lineWidth);
+      }
       frag.appendChild(path);
     });
+    // все точки — одним путём: на картах в сотни узлов это заметно дешевле кругов
+    if (dots) frag.appendChild(svgPath(dots, 'link-dots'));
     svg.innerHTML = '';
     svg.appendChild(frag);
+    paintTrail();
+  }
+
+  function svgPath(d, cls) {
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', d);
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke-linecap', 'round');
+    if (cls) path.setAttribute('class', cls);
+    return path;
+  }
+
+  // отрезок нулевой длины со скруглёнными концами рисуется кружком
+  function dotAt(x, y) { return `M ${x} ${y} h 0.01 `; }
+
+  // светящийся путь от корня к выбранному узлу — только в светлой и тёмной темах
+  function paintTrail() {
+    svg.querySelectorAll('.trail').forEach((g) => g.remove());
+    if (!LOOKS[themeId] || selectedId == null) return;
+    let d = '', dots = '';
+    for (let n = findNode(selectedId); n && n._parent; n = n._parent) {
+      const link = linkPaths.get(n.id);
+      if (!link) return;
+      d += link.d + ' ';
+      dots += link.dots;
+    }
+    if (!d) return;
+    const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    g.setAttribute('class', 'trail');
+    g.append(svgPath(d, 'trail-halo wide'), svgPath(d, 'trail-halo'), svgPath(d, 'trail-core'), svgPath(dots, 'trail-dots'));
+    svg.appendChild(g);
   }
 
   function openLightbox(src) {
@@ -956,6 +1080,7 @@
       const el = nodeEls.get(id);
       if (el) el.classList.add('selected');
     }
+    paintTrail();
     updateInspector();
   }
 
@@ -1886,6 +2011,8 @@
       setZen(!appEl.classList.contains('zen'));
       return;
     }
+    // пока открыт список тем, клавиши его: иначе Tab создаёт узел под меню
+    if (themePop.matches(':popover-open')) return;
     const t = e.target;
     if (t instanceof Element && t.closest('input, textarea')) return;
     if (!currentMap) return;
@@ -1986,12 +2113,48 @@
   });
 
   // ===========================================================================================
+  // Внешний вид: тема приложения, одна на все карты
+  // ===========================================================================================
+  const THEME_NAMES = { classic: 'Базовая', light: 'Светлая', dark: 'Тёмная' };
+  const themePop = $('themePop');
+
+  function setTheme(id) {
+    if (!THEME_NAMES[id]) id = 'classic';
+    if (editingId != null) commitEditing();   // drawAll ниже пересоздаст узлы
+    themeId = id;
+    document.documentElement.dataset.theme = id;
+    try { localStorage.setItem('mv.theme', id); } catch (e) { /* private mode */ }
+    $('themeName').textContent = THEME_NAMES[id];
+    themePop.querySelectorAll('input').forEach((r) => { r.checked = r.value === id; });
+    drawAll();                                // отступы у тем разные — раскладку меряем заново
+  }
+
+  themePop.addEventListener('change', (e) => {
+    const id = e.target.value;
+    if (document.startViewTransition && !document.hidden) document.startViewTransition(() => setTheme(id));
+    else setTheme(id);
+  });
+
+  // список раскрывается вверх от кнопки; в свёрнутой панели — тоже от неё
+  themePop.addEventListener('beforetoggle', (e) => {
+    if (e.newState !== 'open') return;
+    const r = $('themeBtn').getBoundingClientRect();
+    themePop.style.left = r.left + 'px';
+    themePop.style.bottom = (window.innerHeight - r.top + 10) + 'px';
+  });
+  themePop.addEventListener('toggle', (e) => {
+    const current = themePop.querySelector('input:checked');
+    if (e.newState === 'open' && current) current.focus();   // дальше темы листаются стрелками
+  });
+
+  // ===========================================================================================
   // Zen: ⌘\ убирает все панели, остаётся холст
   // ===========================================================================================
   let zenHintTimer = null;
 
   function setZen(on) {
     if (appEl.classList.contains('zen') === !!on) return;
+    if (on && themePop.matches(':popover-open')) themePop.hidePopover();
     // панели меняют размер вьюпорта, поэтому карта уехала бы по экрану —
     // компенсируем сдвигом панорамы на столько же
     const before = viewport.getBoundingClientRect();
@@ -2059,6 +2222,7 @@
   // ===========================================================================================
   (async function init() {
     if (!window.showDirectoryPicker) folderApiWarning.hidden = false;
+    setTheme(document.documentElement.dataset.theme);
     try {
       setSidebarCollapsed(localStorage.getItem('mv.sidebar') === '0');
       setInspectorOpen(localStorage.getItem('mv.inspector') === '1');
@@ -2126,6 +2290,7 @@
       leakedInternals: json.indexOf('"_parent"') >= 0 || json.indexOf('"_el"') >= 0,
     };
   };
+  window.__mindViewerSetTheme = setTheme;
   window.__mindViewerState = function () {
     return {
       title: currentMap && currentMap.root.title,
