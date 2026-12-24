@@ -848,6 +848,7 @@
       const boldSet = node.style && node.style.bold != null;
       if (boldSet || (st.bold && !isRoot)) el.style.fontWeight = st.bold ? '700' : '400';
     } else {
+      el.classList.add('depth-' + Math.min(node._depth, 3));
       el.style.color = st.color;
       el.style.background = st.background;
       el.style.borderColor = st.borderColor;
@@ -1137,16 +1138,10 @@
       const x2 = c.cx - dir * (c.w / 2), y2 = c.cy;
       const bend = Math.abs(x2 - x1) * 0.5;
       const d = `M ${x1} ${y1} C ${x1 + dir * bend} ${y1}, ${x2 - dir * bend} ${y2}, ${x2} ${y2}`;
-      let color = '', width = '';
-      if (themed) {
-        linkPaths.set(node.id, { d, dots: dotAt(x1, y1) + dotAt(x2, y2) });
-        color = themedColors(node, false).line || '';
-        if (node.style && node.style.line_width) width = styleForNode(node, false).lineWidth;
-      } else {
-        const st = styleForNode(node, false);
-        color = st.lineColor;
-        width = st.lineWidth;
-      }
+      linkPaths.set(node.id, { d, dots: dotAt(x1, y1) + dotAt(x2, y2) });
+      const st = styleForNode(node, false);
+      const color = (themed ? themedColors(node, false).line : st.lineColor) || '';
+      const width = node.style && node.style.line_width ? st.lineWidth : '';
       const key = color + '|' + width;
       let run = runs.get(key);
       if (!run || run.n === LINKS_PER_PATH) {
@@ -1156,19 +1151,23 @@
       }
       run.n++;
       run.d += d + ' ';
-      if (themed) run.dots += linkPaths.get(node.id).dots;
+      run.dots += linkPaths.get(node.id).dots;
     });
     // Линии одного вида рисуем пачками. По элементу на связь — тормозит сдвиг
     // холста (65 мс на кадр при 736 узлах), одним путём на всю карту — масштаб:
     // такой путь пересчитывается целиком для каждой плитки экрана.
     batches.forEach((run) => {
-      const path = svgPath(run.d, themed ? 'link' : '');
+      const path = svgPath(run.d, 'link');
       if (run.color) path.style.stroke = run.color;
       if (run.width) path.style.strokeWidth = run.width;
       frag.appendChild(path);
     });
     // точки — поверх линий, теми же пачками: заметно дешевле отдельных кругов
-    batches.forEach((run) => { if (run.dots) frag.appendChild(svgPath(run.dots, 'link-dots')); });
+    batches.forEach((run) => {
+      const path = svgPath(run.dots, 'link-dots');
+      if (!themed) path.style.stroke = run.color;
+      frag.appendChild(path);
+    });
     svg.innerHTML = '';
     svg.appendChild(frag);
     paintTrail();
@@ -1186,10 +1185,10 @@
   // отрезок нулевой длины со скруглёнными концами рисуется кружком
   function dotAt(x, y) { return `M ${x} ${y} h 0.01 `; }
 
-  // светящийся путь от корня к выбранному узлу — только в светлой и тёмной темах
+  // светящийся путь от корня к выбранному узлу
   function paintTrail() {
     svg.querySelectorAll('.trail').forEach((g) => g.remove());
-    if (!LOOKS[themeId] || selectedId == null) return;
+    if (selectedId == null) return;
     let d = '', dots = '';
     for (let n = findNode(selectedId); n && n._parent; n = n._parent) {
       const link = linkPaths.get(n.id);
