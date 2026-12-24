@@ -84,7 +84,7 @@
   const appEl = $('app');
   const zenHint = $('zenHint');
   const viewport = $('viewport');
-  const canvasLayer = $('canvasLayer');
+  const canvasLayer = $('canvasLayer'), panLayer = $('panLayer'), grid = $('grid');
   const svg = $('connectorsSvg');
   const nodesLayer = $('nodesLayer');
   const zoomLevelEl = $('zoomLevel');
@@ -93,6 +93,7 @@
   const lightboxImg = $('lightboxImg');
   const saveStatusEl = $('saveStatus');
   const inspector = $('inspector');
+  const toolStack = document.querySelector('.tool-stack');
   const dropMark = $('dropMark');
 
   // ---------------------------------------------------------------------
@@ -117,6 +118,7 @@
   let selectedId = null;
   let editingId = null;
   let editSnapshot = null;       // map state captured when inline editing started
+  let openedByClicks = false;    // правку открыл двойной клик, и серия кликов ещё идёт
   let editingIsNew = false;      // the node was created for this edit and dies if left blank
   let undoStack = [], redoStack = [];
   let dirty = false;
@@ -203,19 +205,69 @@
   const fileIconSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="9.5" width="7" height="5" rx="1.5"/><rect x="15" y="4" width="6" height="4" rx="1.5"/><rect x="15" y="16" width="6" height="4" rx="1.5"/><path d="M10 12h1.5a1.5 1.5 0 0 0 1.5-1.5V7.5A1.5 1.5 0 0 1 14.5 6h.5M13 12v4.5a1.5 1.5 0 0 0 1.5 1.5h.5"/></svg>';
   const chevSvg = '<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
 
+  const mapsPanel = $('mapsPanel'), mapsToggle = $('mapsToggle'), mapsBody = $('mapsBody');
+  const searchBtn = $('searchBtn'), searchBox = $('searchBox');
+  // Папки по умолчанию свёрнуты. Помним раскрытые, а не свёрнутые: дерево
+  // пересобирается после каждой новой карты, и открытое не должно захлопнуться.
+  const openFolders = new Set();
+  let mapsOpen = false;
+
+  // Корневая папка — это само окно: её имя в шапке, а в списке сразу содержимое
   function renderSidebar() {
     sidebarTree.innerHTML = '';
-    if (!fileTree || !fileTree.children || fileTree.children.length === 0) {
+    const kids = (fileTree && fileTree.children) || [];
+    showMapsPanel(fileTree ? fileTree.name : '', kids.length ? flattenMindFiles(fileTree, []).length : 0);
+    searchBtn.disabled = !kids.length;
+    if (!kids.length) {
       sidebarTree.innerHTML = '<div class="tree-empty">Файлы .mind не найдены</div>';
       return;
     }
-    sidebarTree.appendChild(renderTreeNode(fileTree, ''));
+    kids.forEach((c) => sidebarTree.appendChild(renderTreeNode(c, fileTree.name + '/')));
+    filterTree();
   }
+
+  function showMapsPanel(name, count) {
+    mapsPanel.hidden = false;
+    $('mapsName').textContent = name;
+    $('mapsCount').textContent = count || '';
+    $('mapsCount').hidden = !count;
+  }
+
+  function setFold(box, btn, on) {
+    box.classList.toggle('open', on);
+    box.inert = !on;                       // в свёрнутое нельзя попасть с клавиатуры
+    btn.setAttribute('aria-expanded', String(on));
+  }
+
+  function setMapsOpen(on) {
+    mapsOpen = !!on;
+    setFold(mapsBody, mapsToggle, mapsOpen);
+    try { localStorage.setItem('mv.maps', mapsOpen ? '1' : '0'); } catch (e) { /* private mode */ }
+  }
+  mapsToggle.addEventListener('click', () => setMapsOpen(!mapsBody.classList.contains('open')));
+
+  function setSearchOpen(on) {
+    setFold(searchBox, searchBtn, on);
+    searchBtn.classList.toggle('on', on);
+    if (on) { searchInput.focus(); return; }
+    searchInput.value = '';
+    filterTree();
+  }
+  searchBtn.addEventListener('click', () => setSearchOpen(!searchBox.classList.contains('open')));
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    setSearchOpen(false);
+    searchBtn.focus();
+  });
 
   function renderTreeNode(node, pathPrefix) {
     if (node.type === 'folder') {
       const wrap = document.createElement('div');
+      const key = pathPrefix + node.name;
       wrap.className = 'tree-folder';
+      wrap._key = key;
+      wrap.classList.toggle('collapsed', !openFolders.has(key));
       const label = document.createElement('div');
       label.className = 'tree-folder-label';
       label.innerHTML = chevSvg + folderIconSvg + '<span class="fname"></span><span class="badge"></span>';
@@ -224,7 +276,10 @@
       const childrenBox = document.createElement('div');
       childrenBox.className = 'tree-folder-children';
       node.children.forEach((c) => childrenBox.appendChild(renderTreeNode(c, pathPrefix + node.name + '/')));
-      label.addEventListener('click', () => wrap.classList.toggle('collapsed'));
+      label.addEventListener('click', () => {
+        const closed = wrap.classList.toggle('collapsed');
+        if (closed) openFolders.delete(key); else openFolders.add(key);
+      });
       wrap.appendChild(label);
       wrap.appendChild(childrenBox);
       return wrap;
@@ -245,12 +300,21 @@
     if (activeFileEl) activeFileEl.classList.add('active');
   }
 
-  searchInput.addEventListener('input', () => {
+  searchInput.addEventListener('input', filterTree);
+
+  // Поиск раскрывает окно и папки с находками; когда запрос стёрли, всё
+  // возвращается к тому, что пользователь раскрыл сам
+  function filterTree() {
     const q = searchInput.value.trim().toLowerCase();
     if (!q) {
-      sidebarTree.querySelectorAll('.tree-folder, .tree-file').forEach((n) => (n.style.display = ''));
+      sidebarTree.querySelectorAll('.tree-folder, .tree-file').forEach((n) => {
+        n.style.display = '';
+        if (n._key) n.classList.toggle('collapsed', !openFolders.has(n._key));
+      });
+      setFold(mapsBody, mapsToggle, mapsOpen);
       return;
     }
+    setFold(mapsBody, mapsToggle, true);
     sidebarTree.querySelectorAll('.tree-file').forEach((n) => {
       n.style.display = n.textContent.toLowerCase().includes(q) ? '' : 'none';
     });
@@ -268,7 +332,7 @@
       folderEl.style.display = nameMatch || anyVisible ? '' : 'none';
       if (nameMatch || anyVisible) folderEl.classList.remove('collapsed');
     });
-  });
+  }
 
   // ===========================================================================================
   // Loading a .mind file
@@ -635,6 +699,26 @@
     };
   }
 
+  // --- готовые стили узлов -------------------------------------------------------------------
+  // Вид рисует CSS (.look-<id>), в файл идёт style.look. Рядом пишем обычные
+  // цвета: их поймёт программа, которая про look не знает, например MindMeister.
+  const NODE_STYLES = [
+    { id: 'violet', name: 'Фиолет', bg: '5A2BE2', ink: 'FFFFFF', line: '5A2BE2' },
+    { id: 'night', name: 'Ночь', bg: '1A1430', ink: 'FFFFFF', line: '1A1430' },
+    // стеклянные: цвет текста берут у темы
+    { id: 'blue', name: 'Синий', bg: 'DCE8FF', ink: null, line: '3478FF' },
+    { id: 'red', name: 'Красный', bg: 'FFE0E4', ink: null, line: 'FF3E58' },
+    { id: 'white', name: 'Белый', bg: 'FFFFFF', ink: '1A1430', line: 'E4DBFF' },
+    { id: 'dawn', name: 'Заря', bg: 'FFE1D6', ink: '1A1430', line: 'FF9C8A' },
+    { id: 'sphere', name: 'Сфера', bg: 'BDEFE6', ink: '1A1430', line: '8FDCD0' },
+    { id: 'rainbow', name: 'Радуга', bg: 'FFFFFF', ink: '1A1430', line: '6E7BFF' },
+  ];
+  const lookOf = (node) => {
+    const id = node.style && node.style.look;
+    return (id && NODE_STYLES.find((l) => l.id === id)) || null;
+  };
+  const lookClasses = (look) => ['look', 'look-' + look.id, !look.ink ? 'look-glass' : look.ink === 'FFFFFF' ? 'look-deep' : 'look-pale'];
+
   // --- цвета узлов в светлой и тёмной темах ------------------------------------------------
   // Вид узлов задаёт CSS; скрипту остаётся то, что зависит от файла: цвета,
   // выставленные узлу вручную. surface — примерный цвет стекла вместе с фоном
@@ -743,7 +827,14 @@
     const el = document.createElement('div');
     el.className = 'node' + (isRoot ? ' root-node' : '');
     el.dataset.id = String(node.id);
-    if (LOOKS[themeId]) {
+    const look = lookOf(node);
+    if (look) {
+      el.classList.add('depth-' + Math.min(node._depth, 3), ...lookClasses(look));
+      const ink = rgbOf(node.style.color || look.ink);
+      const glass = !look.ink && LOOKS[themeId];
+      if (ink) el.style.color = `rgb(${(glass ? readable(ink, glass.surface, 4.5) : ink).join(' ')})`;
+      el.style.fontWeight = st.bold ? '700' : '400';
+    } else if (LOOKS[themeId]) {
       // остальное красит CSS темы по глубине узла
       const own = themedColors(node, isRoot);
       el.classList.add('depth-' + Math.min(node._depth, 3));
@@ -802,6 +893,11 @@
       b.textContent = g.text;
       txt.appendChild(b);
     });
+    const own = node.style || {};
+    if (own.underline) txt.style.textDecorationLine = 'underline';
+    // только вид: в файле текст остаётся, как набран
+    if (own.caps) txt.style.textTransform = 'uppercase';
+    if (own.align) txt.style.textAlign = own.align;
     body.appendChild(txt);
 
     if (node.link && node.link.url) {
@@ -863,6 +959,15 @@
       // startEditing выделил бы весь текст заново
       if (editingId === node.id) return;
       startEditing(node.id);
+      openedByClicks = true;
+    });
+    el.addEventListener('mousedown', (e) => {
+      if (e.detail <= 1) openedByClicks = false;
+      if (!openedByClicks || editingId !== node.id || e.detail < 3) return;
+      // Второй двойной клик сразу за тем, что открыл правку, браузер считает
+      // третьим и четвёртым подряд и выделяет абзац. Отсчитываем клики заново.
+      e.preventDefault();
+      selectAtPoint(e.clientX, e.clientY, e.detail >= 4);
     });
     attachNodeDrag(el, node);
     return el;
@@ -915,6 +1020,7 @@
   // Measures whatever is on screen and places it. Split out of drawAll so that
   // inline editing can reflow the map on every keystroke without throwing away
   // the element that currently holds the caret.
+  const LINKS_PER_PATH = 24;
   function relayout() {
     if (!currentMap || !nodeEls.size) return;
     const visible = collectVisible(currentMap.root);
@@ -985,8 +1091,10 @@
     boxes.forEach((b) => {
       const L = layoutById.get(b.node.id);
       if (!L) return;
-      b.el.style.left = L.cx + 'px';
-      b.el.style.top = L.cy + 'px';
+      // угол, а не центр с translate(-50%): свой transform у каждого узла стоил
+      // Chrome десятков миллисекунд на кадр при сдвиге холста
+      b.el.style.left = (L.cx - L.w / 2) + 'px';
+      b.el.style.top = (L.cy - L.h / 2) + 'px';
       b.el.classList.toggle('to-left', L.dir < 0);
       // a pill only reads well while the label stays on one line
       b.el.classList.toggle('pill', !!b.el._pill && b.h <= b.el._fontSize * 1.5 + 20);
@@ -998,8 +1106,8 @@
 
     const frag = document.createDocumentFragment();
     const themed = !!LOOKS[themeId];
-    let dots = '';
     linkPaths = new Map();
+    const runs = new Map(), batches = [];
     visible.forEach((node) => {
       if (!node._parent) return;
       const p = layoutById.get(node._parent.id);
@@ -1010,23 +1118,38 @@
       const x2 = c.cx - dir * (c.w / 2), y2 = c.cy;
       const bend = Math.abs(x2 - x1) * 0.5;
       const d = `M ${x1} ${y1} C ${x1 + dir * bend} ${y1}, ${x2 - dir * bend} ${y2}, ${x2} ${y2}`;
-      const path = svgPath(d);
+      let color = '', width = '';
       if (themed) {
         linkPaths.set(node.id, { d, dots: dotAt(x1, y1) + dotAt(x2, y2) });
-        dots += linkPaths.get(node.id).dots;
-        path.setAttribute('class', 'link');
-        const own = themedColors(node, false);
-        if (own.line) path.style.stroke = own.line;
-        if (node.style && node.style.line_width) path.style.strokeWidth = styleForNode(node, false).lineWidth;
+        color = themedColors(node, false).line || '';
+        if (node.style && node.style.line_width) width = styleForNode(node, false).lineWidth;
       } else {
         const st = styleForNode(node, false);
-        path.setAttribute('stroke', st.lineColor);
-        path.setAttribute('stroke-width', st.lineWidth);
+        color = st.lineColor;
+        width = st.lineWidth;
       }
+      const key = color + '|' + width;
+      let run = runs.get(key);
+      if (!run || run.n === LINKS_PER_PATH) {
+        run = { color, width, d: '', dots: '', n: 0 };
+        runs.set(key, run);
+        batches.push(run);
+      }
+      run.n++;
+      run.d += d + ' ';
+      if (themed) run.dots += linkPaths.get(node.id).dots;
+    });
+    // Линии одного вида рисуем пачками. По элементу на связь — тормозит сдвиг
+    // холста (65 мс на кадр при 736 узлах), одним путём на всю карту — масштаб:
+    // такой путь пересчитывается целиком для каждой плитки экрана.
+    batches.forEach((run) => {
+      const path = svgPath(run.d, themed ? 'link' : '');
+      if (run.color) path.style.stroke = run.color;
+      if (run.width) path.style.strokeWidth = run.width;
       frag.appendChild(path);
     });
-    // все точки — одним путём: на картах в сотни узлов это заметно дешевле кругов
-    if (dots) frag.appendChild(svgPath(dots, 'link-dots'));
+    // точки — поверх линий, теми же пачками: заметно дешевле отдельных кругов
+    batches.forEach((run) => { if (run.dots) frag.appendChild(svgPath(run.dots, 'link-dots')); });
     svg.innerHTML = '';
     svg.appendChild(frag);
     paintTrail();
@@ -1095,8 +1218,8 @@
   function revealNode(id) {
     const L = layoutById.get(id);
     if (!L) return;
-    const vp = viewportSize();
-    const sx = L.cx * scale + panX, sy = L.cy * scale + panY;
+    const vp = freeView();
+    const sx = L.cx * scale + panX - vp.left, sy = L.cy * scale + panY;
     const m = 80;
     let dx = 0, dy = 0;
     if (sx < m) dx = m - sx; else if (sx > vp.width - m) dx = vp.width - m - sx;
@@ -1139,6 +1262,20 @@
     txt.addEventListener('paste', onEditPaste);
     relayout();
     revealNode(id);
+  }
+
+  // ставит каретку под курсор или выделяет слово под ним
+  function selectAtPoint(x, y, word) {
+    const at = document.caretRangeFromPoint ? document.caretRangeFromPoint(x, y) : null;
+    if (!at || !at.startContainer.parentElement.closest('.node-text.editing')) return;
+    const sel = window.getSelection();
+    const box = at.startContainer, i = at.startOffset;
+    if (!word || box.nodeType !== Node.TEXT_NODE) { sel.collapse(box, i); return; }
+    const isWord = /[\p{L}\p{N}\p{M}_]/u;
+    let a = i, b = i;
+    while (a > 0 && isWord.test(box.data[a - 1])) a--;
+    while (b < box.data.length && isWord.test(box.data[b])) b++;
+    sel.setBaseAndExtent(box, a, box, b);
   }
 
   function onEditInput() { relayout(); }
@@ -1446,40 +1583,87 @@
   // ===========================================================================================
   // Inspector
   // ===========================================================================================
+  const TEXT_COLORS = [['6D3DF5', 'Фиолетовый'], ['1F6BFF', 'Синий'], ['0E9F6E', 'Зелёный'], ['E08600', 'Янтарный'], ['E5384B', 'Красный'], ['D6409F', 'Розовый']];
+  const FILL_COLORS = [['BBA8FF', 'Сиреневый'], ['8FBCFF', 'Голубой'], ['8CE0B6', 'Мятный'], ['FFE08A', 'Жёлтый'], ['FFB199', 'Персиковый'], ['FFB0DA', 'Розовый']];
+
   function renderStylePalette() {
     const box = $('stylePalette');
     box.innerHTML = '';
-    const reset = document.createElement('button');
-    reset.className = 'style-swatch reset';
-    reset.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="m6.5 17.5 11-11"/></svg>';
-    reset.title = 'Сбросить оформление';
-    reset.addEventListener('click', () => {
-      const n = selectedNode();
-      if (n) resetNodeStyle(n);
+    NODE_STYLES.forEach((look) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'style-swatch';
+      b.dataset.look = look.id;
+      const chip = document.createElement('span');
+      chip.className = 'swatch-chip ' + lookClasses(look).join(' ');
+      if (look.ink) chip.style.color = '#' + look.ink;
+      chip.textContent = 'Аа';
+      b.append(chip, look.name);
+      b.addEventListener('click', () => withSelected((n) => {
+        // повторное нажатие снимает стиль
+        if (lookOf(n) === look) setNodeStyle(n, { look: null, backgroundColor: null, borderColor: null, color: null });
+        else setNodeStyle(n, { look: look.id, backgroundColor: look.bg, borderColor: look.line, color: look.ink });
+      }));
+      box.appendChild(b);
     });
-    box.appendChild(reset);
+    renderDots($('textDots'), TEXT_COLORS, 'Цвет темы', setTextColor);
+    renderDots($('fillDots'), FILL_COLORS, 'Без заливки', setFill);
+  }
 
-    // most exported maps carry no palette of their own — offer the stock one
-    const themeStyles = (currentMap && currentMap.theme && currentMap.theme.styles) || [];
-    const styles = themeStyles.length ? themeStyles : DEFAULT_THEME.styles;
-    styles.forEach((s) => {
-      const sw = document.createElement('button');
-      sw.className = 'style-swatch';
-      sw.style.background = hex(s.backgroundColor, '#ffffff');
-      sw.style.color = hex(s.color, '#3d474d');
-      sw.textContent = 'A';
-      sw.title = 'Применить стиль темы';
-      sw.addEventListener('click', () => {
-        const n = selectedNode();
-        if (!n) return;
-        setNodeStyle(n, {
-          color: bare(hex(s.color, '3D474D')),
-          backgroundColor: s.backgroundColor ? bare(s.backgroundColor) : null,
-          borderColor: s.borderColor ? bare(s.borderColor) : null,
-        });
-      });
-      box.appendChild(sw);
+  // ряд цветов: «как в теме», готовые и свой
+  function renderDots(box, colors, resetTitle, apply) {
+    box.innerHTML = '';
+    [['', resetTitle], ...colors].forEach(([value, title]) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'dot' + (value ? '' : ' none');
+      b.dataset.color = value;
+      b.title = title;
+      b.setAttribute('aria-label', title);
+      if (value) b.style.background = '#' + value;
+      b.addEventListener('click', () => withSelected((n) => apply(n, value || null)));
+      box.appendChild(b);
     });
+    const own = document.createElement('label');
+    own.className = 'dot custom';
+    own.title = 'Свой цвет';
+    const input = document.createElement('input');
+    input.type = 'color';
+    input.setAttribute('aria-label', 'Свой цвет');
+    input.addEventListener('change', () => withSelected((n) => apply(n, bare(input.value))));
+    own.appendChild(input);
+    box.appendChild(own);
+  }
+
+  function markDots(box, value, shown) {
+    const v = bare(value);
+    let known = false;
+    box.querySelectorAll('button').forEach((b) => {
+      const on = b.dataset.color === v;
+      known = known || on;
+      b.setAttribute('aria-pressed', on);
+    });
+    box.querySelector('.custom').classList.toggle('on', !known);
+    box.querySelector('input').value = shown.length === 7 ? shown.toLowerCase() : '#ffffff';
+  }
+
+  function setTextColor(n, color) {
+    const look = lookOf(n);
+    setNodeStyle(n, { color: color || (look ? look.ink : null) });
+  }
+
+  // своя заливка заменяет готовый стиль
+  function setFill(n, color) {
+    const look = lookOf(n);
+    const st = n.style || {};
+    let ink = look && (st.color || null) === look.ink ? null : st.color || null;
+    // в базовой теме цвет текста сам не подстраивается под заливку
+    if (color && !ink) {
+      const dark = [61, 71, 77];
+      if (contrast(dark, rgbOf(color)) < 3) ink = 'FFFFFF';
+      else if (!n._parent) ink = '3D474D';
+    }
+    setNodeStyle(n, { look: null, backgroundColor: color, borderColor: color, color: ink });
   }
 
   function setInspectorOpen(open) {
@@ -1489,25 +1673,44 @@
     updateInspector();
   }
 
+  // поле ссылки спрятано за значком и открыто только у того узла, где его раскрыли
+  let linkOpenFor = null;
+  function setLinkOpen(id) {
+    linkOpenFor = id;
+    setFold($('linkBox'), $('linkBtn'), id != null);
+  }
+
   function updateInspector() {
     inspector.hidden = !inspectorOpen || !currentMap;
     if (inspector.hidden) return;
     const node = selectedNode();
     $('inspEmpty').hidden = !!node;
     inspector.querySelector('.insp-body').hidden = !node;
+    inspector.querySelector('.insp-foot').hidden = !node;
     if (!node) return;
     const isRoot = !node._parent;
     const eff = styleForNode(node, isRoot);
     const st = node.style || {};
+    const look = lookOf(node);
+    const press = (el, on) => el.setAttribute('aria-pressed', !!on);
+    const pick = (id, key, value) => $(id).querySelectorAll('button').forEach((b) => press(b, b.dataset[key] === value));
 
-    $('boldBtn').classList.toggle('on', !!eff.bold);
-    $('italicBtn').classList.toggle('on', !!eff.italic);
-    $('fontSizeSel').value = String(st.fontSize || (isRoot ? 150 : 100));
-    $('shapeSel').value = eff.pill ? 'pill' : 'box';
-    $('textColor').value = eff.color.length === 7 ? eff.color : '#3d474d';
-    $('bgColor').value = eff.background.length === 7 ? eff.background : '#ffffff';
-    $('linkInput').value = (node.link && node.link.url) || '';
-    $('noteInput').value = node.note ? (typeof node.note === 'string' ? node.note : node.note.text || '') : '';
+    $('stylePalette').querySelectorAll('button').forEach((b) => press(b, look && b.dataset.look === look.id));
+    press($('boldBtn'), eff.bold);
+    press($('italicBtn'), eff.italic);
+    press($('underlineBtn'), st.underline);
+    press($('capsBtn'), st.caps);
+    const themeStyle = (currentMap.theme || {})[isRoot ? 'root_style' : 'nodes_style'];
+    pick('sizeSeg', 'size', String(st.fontSize || (themeStyle && themeStyle.fontSize) || 100));
+    pick('alignSeg', 'align', st.align || 'left');
+    pick('shapeSeg', 'shape', eff.pill ? 'pill' : 'box');
+    markDots($('textDots'), look && (st.color || null) === look.ink ? '' : st.color, eff.color);
+    markDots($('fillDots'), look ? '' : st.backgroundColor, eff.background);
+
+    const url = (node.link && node.link.url) || '';
+    $('linkInput').value = url;
+    $('linkBtn').classList.toggle('on', !!url);
+    if (linkOpenFor !== node.id) setLinkOpen(null);
     $('deleteNodeBtn').disabled = isRoot;
   }
 
@@ -1522,33 +1725,31 @@
   $('italicBtn').addEventListener('click', () => withSelected((n) => {
     setNodeStyle(n, { italic: !styleForNode(n, !n._parent).italic });
   }));
-  $('fontSizeSel').addEventListener('change', (e) => withSelected((n) => {
-    setNodeStyle(n, { fontSize: Number(e.target.value) });
-  }));
-  $('shapeSel').addEventListener('change', (e) => withSelected((n) => {
-    setNodeStyle(n, { boxStyle: e.target.value === 'pill' ? 'pill' : null });
-  }));
-  $('textColor').addEventListener('change', (e) => withSelected((n) => {
-    setNodeStyle(n, { color: bare(e.target.value) });
-  }));
-  $('bgColor').addEventListener('change', (e) => withSelected((n) => {
-    const v = bare(e.target.value);
-    setNodeStyle(n, { backgroundColor: v, borderColor: v });
+  const toggleMark = (key) => () => withSelected((n) => {
+    setNodeStyle(n, { [key]: n.style && n.style[key] ? null : true });
+  });
+  $('underlineBtn').addEventListener('click', toggleMark('underline'));
+  $('capsBtn').addEventListener('click', toggleMark('caps'));
+  $('resetStyleBtn').addEventListener('click', () => withSelected((n) => { if (n.style) resetNodeStyle(n); }));
+  // группа кнопок «одно из»: повторное нажатие на выбранное ничего не меняет
+  const onPick = (id, apply) => $(id).addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (b && b.getAttribute('aria-pressed') !== 'true') withSelected((n) => apply(n, b.dataset));
+  });
+  onPick('sizeSeg', (n, d) => setNodeStyle(n, { fontSize: Number(d.size) }));
+  onPick('alignSeg', (n, d) => setNodeStyle(n, { align: d.align === 'left' ? null : d.align }));
+  onPick('shapeSeg', (n, d) => setNodeStyle(n, { boxStyle: d.shape === 'pill' ? 'pill' : null }));
+  $('linkBtn').addEventListener('click', () => withSelected((n) => {
+    const open = linkOpenFor !== n.id;
+    setLinkOpen(open ? n.id : null);
+    if (open) $('linkInput').focus();
   }));
   $('linkInput').addEventListener('change', (e) => withSelected((n) => {
-    const url = e.target.value.trim();
+    let url = e.target.value.trim();
+    // «site.ru» без схемы браузер открыл бы как файл рядом с приложением
+    if (url && !/^[a-z][a-z\d+.-]*:/i.test(url)) url = 'https://' + url;
     pushUndo();
     n.link = url ? Object.assign({}, n.link || {}, { url }) : null;
-    touch(n);
-    drawAll();
-    markDirty();
-  }));
-  $('noteInput').addEventListener('change', (e) => withSelected((n) => {
-    const text = e.target.value;
-    pushUndo();
-    if (!text.trim()) n.note = null;
-    else if (n.note && typeof n.note === 'object') n.note = Object.assign({}, n.note, { text });
-    else n.note = text;
     touch(n);
     drawAll();
     markDirty();
@@ -1810,16 +2011,38 @@
   // редеет вдвое, чтобы не превращаться в серую рябь.
   const GRID_STEP = 24;
 
-  function applyTransform() {
-    canvasLayer.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
-    zoomLevelEl.textContent = Math.round(scale * 100) + '%';
+  const GRID_BLEED = 96;         // запас сетки за краем экрана, как inset у #grid; больше самой крупной клетки
+  let shownScale = null;         // масштаб сетки и подписи
+  let sharpScale = null;         // масштаб, в котором карта нарисована начисто
+  let sharpTimer = null;
+  // live — идёт щипок: растягиваем готовый слой, а начисто карту перерисовываем,
+  // когда жест замер. Иначе каждый кадр заново рисовались бы сотни теней.
+  function applyTransform(live) {
+    // целые пиксели экрана: готовый слой на дробном сдвиге размывает текст
+    const dpr = window.devicePixelRatio || 1;
+    const x = Math.round(panX * dpr) / dpr, y = Math.round(panY * dpr) / dpr;
+    clearTimeout(sharpTimer);
+    const stretching = !!(live && sharpScale);
+    canvasLayer.classList.toggle('stretching', stretching);
+    if (stretching) sharpTimer = setTimeout(() => applyTransform(), 140);
+    else if (sharpScale !== scale) {
+      sharpScale = scale;
+      canvasLayer.style.transform = `scale(${scale})`;
+    }
+    const stretch = scale / sharpScale;
+    panLayer.style.transform = `translate(${x}px, ${y}px)` + (stretch === 1 ? '' : ` scale(${stretch})`);
     let cell = GRID_STEP * scale;
     while (cell < 12) cell *= 2;
-    viewport.style.backgroundSize = `${cell}px ${cell}px`;
-    viewport.style.backgroundPosition = `${panX}px ${panY}px`;
+    // сетка бесконечна, поэтому сдвигаем её лишь на остаток от клетки
+    const rest = (v) => (((v + GRID_BLEED) % cell) + cell) % cell;
+    grid.style.transform = `translate(${rest(x)}px, ${rest(y)}px)`;
+    if (scale === shownScale) return;
+    shownScale = scale;
+    grid.style.backgroundSize = `${cell}px ${cell}px`;
+    zoomLevelEl.textContent = Math.round(scale * 100) + '%';
   }
 
-  function zoomAt(clientX, clientY, factor) {
+  function zoomAt(clientX, clientY, factor, live) {
     viewToken++;
     const newScale = clamp(scale * factor, MIN_SCALE, MAX_SCALE);
     const worldX = (clientX - panX) / scale;
@@ -1827,7 +2050,12 @@
     panX = clientX - worldX * newScale;
     panY = clientY - worldY * newScale;
     scale = newScale;
-    applyTransform();
+    applyTransform(live);
+  }
+
+  function zoomCentre(factor) {
+    const v = freeView();
+    zoomAt(v.left + v.width / 2, v.height / 2, factor);
   }
 
   // the rect can still be empty before the first paint — fall back to the window.
@@ -1835,9 +2063,20 @@
   function viewportSize() {
     const r = viewport.getBoundingClientRect();
     return {
-      width: Math.max(320, r.width || window.innerWidth - sidebar.offsetWidth),
+      width: Math.max(320, r.width || window.innerWidth),
       height: Math.max(240, r.height || window.innerHeight),
     };
+  }
+
+  // Холст лежит и под левым окном с тулбаром, и под инспектором; карту вписываем в то,
+  // что осталось. Скрытая панель даёт нулевую ширину.
+  function freeView() {
+    const vp = viewportSize();
+    const left = toolStack.offsetWidth ? toolStack.offsetLeft + toolStack.offsetWidth : 0;
+    const right = inspector.offsetWidth ? inspector.offsetWidth + 12 : 0;
+    const width = vp.width - left - right;
+    if (width < 320) return { left: 0, width: vp.width, height: vp.height };
+    return { left, width, height: vp.height };
   }
 
   // …and if it is not laid out yet, wait for a frame that has real geometry
@@ -1853,7 +2092,7 @@
     const pad = 48;
     const bboxW = Math.max(1, maxX - minX) + pad * 2;
     const bboxH = Math.max(1, maxY - minY) + pad * 2;
-    const vp = viewportSize();
+    const vp = freeView();
     return clamp(Math.min(vp.width / bboxW, vp.height / bboxH), MIN_SCALE, 1);
   }
 
@@ -1869,16 +2108,16 @@
     if (!currentMap || !mapBounds) return;
     if (fitScale() >= 0.4) { fitToScreen(); return; }
     const root = layoutById.get(currentMap.root.id);
-    const vp = viewportSize();
+    const vp = freeView();
     scale = 0.85;
     const mapW = (mapBounds.maxX - mapBounds.minX) * scale;
     const hasLeftBranch = mapBounds.minX < root.cx - root.w / 2 - 1;
     if (mapW + 96 <= vp.width) {
-      panX = vp.width / 2 - ((mapBounds.minX + mapBounds.maxX) / 2) * scale;
+      panX = vp.left + vp.width / 2 - ((mapBounds.minX + mapBounds.maxX) / 2) * scale;
     } else if (hasLeftBranch) {
-      panX = vp.width / 2 - root.cx * scale;
+      panX = vp.left + vp.width / 2 - root.cx * scale;
     } else {
-      panX = 48 - (root.cx - root.w / 2) * scale;
+      panX = vp.left + 48 - (root.cx - root.w / 2) * scale;
     }
     panY = vp.height / 2 - root.cy * scale;
     applyTransform();
@@ -1888,12 +2127,12 @@
     if (!currentMap || !mapBounds) return;
     viewToken++;
     const { minX, maxX, minY, maxY } = mapBounds;
-    const vp = viewportSize();
+    const vp = freeView();
     const s = fitScale();
     scale = s;
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
-    panX = vp.width / 2 - cx * s;
+    panX = vp.left + vp.width / 2 - cx * s;
     panY = vp.height / 2 - cy * s;
     applyTransform();
   }
@@ -1917,7 +2156,7 @@
       // (около 100). Обрезаем её, иначе один щелчок с Ctrl прыгает втрое.
       const d = clamp(wheelPixels(e.deltaY, e.deltaMode), -20, 20);
       const factor = Math.exp(-d * 0.01);   // экспонента даёт плавный и обратимый шаг
-      zoomAt(e.clientX - rect.left, e.clientY - rect.top, factor);
+      zoomAt(e.clientX - rect.left, e.clientY - rect.top, factor, true);
       return;
     }
     viewToken++;
@@ -1950,12 +2189,10 @@
   );
 
   $('zoomInBtn').addEventListener('click', () => {
-    const vp = viewportSize();
-    zoomAt(vp.width / 2, vp.height / 2, 1.2);
+    zoomCentre(1.2);
   });
   $('zoomOutBtn').addEventListener('click', () => {
-    const vp = viewportSize();
-    zoomAt(vp.width / 2, vp.height / 2, 1 / 1.2);
+    zoomCentre(1 / 1.2);
   });
   $('fitBtn').addEventListener('click', fitToScreen);
   $('undoBtn').addEventListener('click', undo);
@@ -2074,9 +2311,8 @@
       return;
     }
 
-    const vp = viewportSize();
-    if (e.key === '+' || e.key === '=') zoomAt(vp.width / 2, vp.height / 2, 1.2);
-    else if (e.key === '-' || e.key === '_') zoomAt(vp.width / 2, vp.height / 2, 1 / 1.2);
+    if (e.key === '+' || e.key === '=') zoomCentre(1.2);
+    else if (e.key === '-' || e.key === '_') zoomCentre(1 / 1.2);
     else if (e.key === '0') fitToScreen();
   });
 
@@ -2099,6 +2335,7 @@
       const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
       await idbSet('dirHandle', handle);
       await loadDirectory(handle);
+      setMapsOpen(true);                     // папку только что выбрали — показываем, что в ней
     } catch (err) {
       if (err.name !== 'AbortError') console.error(err);
     }
@@ -2107,12 +2344,12 @@
   // Sidebar collapse
   // ===========================================================================================
   function setSidebarCollapsed(collapsed) {
-    sidebar.classList.toggle('collapsed', !!collapsed);
+    appEl.classList.toggle('side-closed', !!collapsed);
     $('sidebarToggle').title = collapsed ? 'Развернуть панель' : 'Свернуть панель';
     try { localStorage.setItem('mv.sidebar', collapsed ? '0' : '1'); } catch (e) { /* private mode */ }
   }
   $('sidebarToggle').addEventListener('click', () => {
-    setSidebarCollapsed(!sidebar.classList.contains('collapsed'));
+    setSidebarCollapsed(!appEl.classList.contains('side-closed'));
   });
 
   // ===========================================================================================
@@ -2127,7 +2364,7 @@
     themeId = id;
     document.documentElement.dataset.theme = id;
     try { localStorage.setItem('mv.theme', id); } catch (e) { /* private mode */ }
-    $('themeName').textContent = THEME_NAMES[id];
+    $('themeBtn').title = 'Внешний вид: ' + THEME_NAMES[id].toLowerCase();
     themePop.querySelectorAll('input').forEach((r) => { r.checked = r.value === id; });
     drawAll();                                // отступы у тем разные — раскладку меряем заново
   }
@@ -2138,12 +2375,11 @@
     else setTheme(id);
   });
 
-  // список раскрывается вверх от кнопки; в свёрнутой панели — тоже от неё
   themePop.addEventListener('beforetoggle', (e) => {
     if (e.newState !== 'open') return;
     const r = $('themeBtn').getBoundingClientRect();
     themePop.style.left = r.left + 'px';
-    themePop.style.bottom = (window.innerHeight - r.top + 10) + 'px';
+    themePop.style.top = (r.bottom + 8) + 'px';
   });
   themePop.addEventListener('toggle', (e) => {
     const current = themePop.querySelector('input:checked');
@@ -2158,14 +2394,8 @@
   function setZen(on) {
     if (appEl.classList.contains('zen') === !!on) return;
     if (on && themePop.matches(':popover-open')) themePop.hidePopover();
-    // панели меняют размер вьюпорта, поэтому карта уехала бы по экрану —
-    // компенсируем сдвигом панорамы на столько же
-    const before = viewport.getBoundingClientRect();
+    // все панели плавают поверх холста, поэтому карта при этом не сдвигается
     appEl.classList.toggle('zen', !!on);
-    const after = viewport.getBoundingClientRect();
-    panX += before.left - after.left;
-    panY += before.top - after.top;
-    applyTransform();
 
     clearTimeout(zenHintTimer);
     zenHint.hidden = true;
@@ -2218,6 +2448,7 @@
       ? roots[0]
       : { type: 'folder', name: 'Перетащенные файлы', children: roots };
     renderSidebar();
+    setMapsOpen(true);
   });
 
   // ===========================================================================================
@@ -2229,6 +2460,7 @@
     try {
       setSidebarCollapsed(localStorage.getItem('mv.sidebar') === '0');
       setInspectorOpen(localStorage.getItem('mv.inspector') === '1');
+      setMapsOpen(localStorage.getItem('mv.maps') === '1');
     } catch (e) {
       setInspectorOpen(false);
     }
@@ -2242,13 +2474,14 @@
           sidebarTree.innerHTML = '';
           const btn = document.createElement('button');
           btn.className = 'btn-primary';
-          btn.style.margin = '8px 4px';
-          btn.textContent = 'Восстановить доступ к папке «' + handle.name + '»';
+          btn.textContent = 'Восстановить доступ к папке';
           btn.addEventListener('click', async () => {
             const p = await handle.requestPermission({ mode: 'readwrite' });
-            if (p === 'granted') { await idbSet('dirHandle', handle); await loadDirectory(handle); }
+            if (p === 'granted') { await idbSet('dirHandle', handle); await loadDirectory(handle); setMapsOpen(true); }
           });
           sidebarTree.appendChild(btn);
+          showMapsPanel(handle.name, 0);
+          setFold(mapsBody, mapsToggle, true);   // не запоминаем: это просьба, а не выбор
         }
       }
     } catch (err) {
@@ -2273,6 +2506,8 @@
     renderMapUI(title, 'Тест');
     setSelected(currentMap.root.id);
   };
+  // дерево папки без диалога выбора: {type:'folder', name, children:[…]}
+  window.__mindViewerOpenTree = function (tree) { fileTree = tree; renderSidebar(); };
   // lets the tests stand in for the File System Access API, which no automation
   // can drive because its pickers are native dialogs
   window.__mindViewerMockStorage = function (rootHandle, fileHandle, path, name) {
